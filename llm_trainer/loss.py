@@ -298,9 +298,12 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     if ctx.temperature != 1.0:
                         logits_c = logits_c * inv_t
 
-                    chunk_log_probs = log_softmax(logits_c, safe_tgt_c)
+                    lse_c = torch.logsumexp(logits_c, dim=-1)
+                    safe_lse_c = torch.where(torch.isinf(lse_c), torch.zeros_like(lse_c), lse_c)
+                    target_logits = logits_c.gather(-1, safe_tgt_c.unsqueeze(-1)).squeeze(-1)
+                    chunk_log_probs = target_logits - safe_lse_c
                     log_probs_flat[start:end] = torch.where(valid_c, chunk_log_probs, torch.zeros_like(chunk_log_probs))
-                    lse_flat[start:end] = torch.logsumexp(logits_c, dim=-1)
+                    lse_flat[start:end] = lse_c
                 else:
                     m = torch.full((h_c.size(0),), float("-inf"), dtype=torch.float32, device=hidden.device)
                     s = torch.zeros((h_c.size(0),), dtype=torch.float32, device=hidden.device)
@@ -387,7 +390,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     if temperature != 1.0:
                         logits_c = logits_c * inv_t
 
-                    d_logits = F.softmax(logits_c, dim=-1).neg_()
+                    safe_lse_c = torch.where(torch.isinf(lse_c), torch.zeros_like(lse_c), lse_c)
+                    d_logits = torch.exp(logits_c - safe_lse_c.unsqueeze(-1)).neg_()
                     d_logits.scatter_add_(
                         dim=1,
                         index=safe_tgt_c.unsqueeze(1),

@@ -137,7 +137,8 @@ def plot_with_matplotlib(results, separator_indices):
         rows = math.ceil(subset_size / cols)
 
         fig, _ = plt.subplots(nrows=rows, ncols=cols, figsize=(6 * cols, 4 * rows))
-        fig.canvas.manager.set_window_title(f'Metrics Part {fig_idx + 1}')
+        if fig.canvas.manager is not None:
+            fig.canvas.manager.set_window_title(f'Metrics Part {fig_idx + 1}')
 
         axes = fig.axes
 
@@ -203,8 +204,7 @@ def main():
         for i, key in enumerate(sorted_keys):
             metrics = data_map[key]
             for k in all_metric_keys:
-                if k in metrics:
-                    results[k].append(metrics[k])
+                results[k].append(metrics[k] if k in metrics else float('nan'))
 
             curr_epoch, curr_file, _ = key
             prev_epoch, prev_file, _ = prev_key

@@ -14,7 +14,8 @@ from .utils import (
     autocast,
     calc_position_ids,
     _build_deepspeed_kwargs,
-    _build_data_loader_config
+    _build_data_loader_config,
+    build_left_pad_attention_mask
 )
 from .scheduler import LRScheduler, WarmupCosineAnnealingLRScheduler, NoneLRScheduler
 from .partition_utils import zero3_trace_guard
@@ -69,6 +70,12 @@ class PPOValueWarmupTrainer(PPOTrainer):
         return getattr(self.lr_scheduler, 'cur_steps', 0)
 
     def _init_policy_model(self) -> nn.Module:
+        if not self.train_config.init_weights_path:
+            raise ValueError(
+                "PPOValueWarmupTrainer requires `train_config.init_weights_path` to be configured "
+                "so the frozen policy model loads valid pretrained/SFT weights instead of sampling "
+                "trajectories from random initialization."
+            )
         return self._init_frozen_model(self.train_config.init_weights_path)
 
     def _eval(self, tag: str): ...
@@ -161,6 +168,7 @@ class PPOValueWarmupTrainer(PPOTrainer):
                 muon_wd = value_config.weight_decay if value_config.weight_decay is not None else 0.01
 
             if self.is_ds:
+                self._warn_ds_muon_unsupported_options(value_config)
                 unified_momentum = value_config.muon_momentum if value_config.muon_momentum is not None else 0.95
                 for group in muon_groups:
                     group["momentum"] = unified_momentum
@@ -273,12 +281,18 @@ class PPOValueWarmupTrainer(PPOTrainer):
             can_skip_policy: bool
     ) -> Tuple[Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
         eval_batch_size = self.rollout_eval_batch_size
-        values = self._compute_values(
-            self.train_model,
-            full_ids,
-            full_attention_mask,
-            batch_size=eval_batch_size
-        )
+        orig_training = self.train_model.training
+        self.train_model.eval()
+        try:
+            values = self._compute_values(
+                self.train_model,
+                full_ids,
+                full_attention_mask,
+                batch_size=eval_batch_size
+            )
+        finally:
+            if orig_training:
+                self.train_model.train()
         # 预热阶段策略模型冻结，无需计算新旧策略 log_probs 与参考模型 log_probs，彻底省去两次无谓的完整 LLM 前向开销
         return None, values, None
 
@@ -344,7 +358,7 @@ class PPOValueWarmupTrainer(PPOTrainer):
             has_next_act = has_next_act | is_act
 
         input_ids = torch.cat((prompt_ids, completion_ids), dim=1)
-        prompt_masks = self._calc_attention_mask(prompt_ids)
+        prompt_masks = build_left_pad_attention_mask(prompt_ids, TrainerTools().tokenizer.pad).bool()
         attention_mask = torch.cat((prompt_masks, completion_pad_mask), dim=1)
 
         warmup_stats = {

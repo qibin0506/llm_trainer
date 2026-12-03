@@ -162,7 +162,9 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
                     calc_t = T_max
                 else:
                     self.cycle += 1
-                    self.T_cur = 0
+                    # 置为 -1，保证本步保持在 calc_t = T_max (_min_lr) 结束当前周期，
+                    # 下一步进入新周期时 self.T_cur += 1 恰好为 0 (calc_t = 0)，准确回到峰值 _max_lr
+                    self.T_cur = -1
                     calc_t = T_max
                     self._cosine_annealing_base_lr = self._max_lr
 

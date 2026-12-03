@@ -25,9 +25,67 @@ from llm_model import LlmModel, ModelConfig, VLMConfig, VlmModel
 
 from .tools import TrainerTools
 from .train_configs import GenerateConfig
-from .utils import get_dtype, empty_cache, batch_repeat_image_tok
+from .utils import get_dtype, empty_cache, batch_repeat_image_tok, build_completion_mask, build_left_pad_attention_mask
 from .generate_utils import batch_generate, generate
 from .partition_utils import get_full_state_dict_on_rank0, unwrap_model,  unwrap_model_for_generation
+
+
+def _compute_image_counts_per_sample(
+        prompts: torch.Tensor,
+        gen_model: Optional[torch.nn.Module],
+        tokens_per_image: Optional[int],
+        already_expanded: bool = True,
+) -> Optional[List[int]]:
+    """按样本统计实际包含的图像张数，用于根据前缀和精确切片 pixel_values。"""
+    image_tok = getattr(TrainerTools().tokenizer, "image", None)
+    if image_tok is None and gen_model is not None and hasattr(gen_model, "vlm_config"):
+        image_tok = getattr(gen_model.vlm_config, "image_tok", None)
+    if image_tok is None:
+        return None
+
+    raw_counts = (prompts == image_tok).sum(dim=1).cpu().tolist()
+    if already_expanded:
+        effective_tpi = tokens_per_image if (tokens_per_image is not None and tokens_per_image > 0) else None
+        if effective_tpi is None and gen_model is not None and hasattr(gen_model, "vlm_config"):
+            effective_tpi = getattr(gen_model.vlm_config, "tokens_per_image", None)
+        if effective_tpi is not None and effective_tpi > 1:
+            return [c // effective_tpi for c in raw_counts]
+    return raw_counts
+
+
+def _slice_pixel_values_by_indices(
+        pixel_values: Optional[torch.Tensor],
+        img_counts: Optional[List[int]],
+        indices: List[int],
+) -> Optional[torch.Tensor]:
+    """按每条样本的图像张数前缀和，从紧凑拼接的 pixel_values 中精确提取 indices 对应的图像子集。"""
+    if pixel_values is None or not indices:
+        return None
+    if img_counts is None:
+        if pixel_values.shape[0] >= max(indices) + 1:
+            return pixel_values[indices]
+        return pixel_values
+
+    offsets = [0]
+    for c in img_counts:
+        offsets.append(offsets[-1] + c)
+
+    if offsets[-1] == pixel_values.shape[0]:
+        slices = []
+        for idx in indices:
+            s, e = offsets[idx], offsets[idx + 1]
+            if e > s:
+                slices.append(pixel_values[s:e])
+        if not slices:
+            return None
+        return torch.cat(slices, dim=0)
+
+    if pixel_values.shape[0] == len(img_counts):
+        return pixel_values[indices]
+    raise ValueError(
+        f"pixel_values count ({pixel_values.shape[0]}) does not match expected total image count ({offsets[-1]}) "
+        f"or batch size ({len(img_counts)})"
+    )
 
 
 class GenerationServiceBase:
@@ -243,17 +301,23 @@ class SyncCentralGenerationService(GenerationServiceBase):
 
         local_prompts = prompt_ids.cpu().tolist()
         gathered_prompts = [None for _ in range(self.world_size)]
+        local_pixel_values = pixel_values.detach().cpu() if pixel_values is not None else None
+        gathered_pixel_values = [None for _ in range(self.world_size)]
 
         if self.world_size > 1:
             dist.all_gather_object(gathered_prompts, local_prompts)
+            dist.all_gather_object(gathered_pixel_values, local_pixel_values)
         else:
             gathered_prompts[0] = local_prompts
+            gathered_pixel_values[0] = local_pixel_values
 
         gathered_results = [[] for _ in range(self.world_size)]
 
         if TrainerTools().parallel.is_main_process:
+            pad_token_id = TrainerTools().tokenizer.pad
             for target_rank in range(self.world_size):
                 target_prompts = gathered_prompts[target_rank]
+                target_pixel_values = gathered_pixel_values[target_rank]
 
                 if task_type == 'eval' and target_rank != 0:
                     gathered_results[target_rank] = []
@@ -264,11 +328,23 @@ class SyncCentralGenerationService(GenerationServiceBase):
                     continue
 
                 target_prompts_tensor = torch.tensor(target_prompts, dtype=torch.long, device=self.generation_device)
-                attention_mask = (target_prompts_tensor != TrainerTools().tokenizer.pad).long()
+                attention_mask = build_left_pad_attention_mask(target_prompts_tensor, pad_token_id)
 
+                orig_tpi = tokens_per_image
+                did_expand = False
                 if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
                     target_prompts_tensor, attention_mask = batch_repeat_image_tok(
                         target_prompts_tensor, tokens_per_image, attention_mask
+                    )
+                    did_expand = True
+
+                img_counts = None
+                if target_pixel_values is not None:
+                    img_counts = _compute_image_counts_per_sample(
+                        target_prompts_tensor,
+                        self.gen_model,
+                        orig_tpi,
+                        already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
                     )
 
                 max_new_tokens = max(generate_config.max_new_tokens, 1)
@@ -279,12 +355,13 @@ class SyncCentralGenerationService(GenerationServiceBase):
                     actual_chunk_size = len(target_prompts_tensor)
 
                 for chunk_start in range(0, len(target_prompts_tensor), actual_chunk_size):
-                    chunk_prompts = target_prompts_tensor[chunk_start: chunk_start + actual_chunk_size]
-                    chunk_mask = attention_mask[chunk_start: chunk_start + actual_chunk_size]
+                    chunk_end = min(chunk_start + actual_chunk_size, len(target_prompts_tensor))
+                    chunk_prompts = target_prompts_tensor[chunk_start: chunk_end]
+                    chunk_mask = attention_mask[chunk_start: chunk_end]
 
-                    chunk_pixel_values = None
-                    if pixel_values is not None:
-                        chunk_pixel_values = pixel_values[chunk_start: chunk_start + actual_chunk_size]
+                    chunk_pixel_values = _slice_pixel_values_by_indices(
+                        target_pixel_values, img_counts, list(range(chunk_start, chunk_end))
+                    )
 
                     out_ids, _ = batch_generate(
                         model=self.gen_model,
@@ -451,15 +528,27 @@ class ParallelGenerationService(GenerationServiceBase):
         empty_cache()
 
         local_prompts_tensor = prompt_ids.to(self.generation_device)
+        orig_tpi = tokens_per_image
+        did_expand = False
         if tokens_per_image is not None and tokens_per_image > 1:
             from .utils import batch_repeat_image_tok
             local_prompts_tensor, _ = batch_repeat_image_tok(local_prompts_tensor, tokens_per_image, None)
             tokens_per_image = -1
+            did_expand = True
 
         if local_prompts_tensor.numel() == 0:
             return []
 
-        attention_mask = (local_prompts_tensor != TrainerTools().tokenizer.pad).long()
+        attention_mask = build_left_pad_attention_mask(local_prompts_tensor, TrainerTools().tokenizer.pad)
+        img_counts = None
+        if pixel_values is not None:
+            img_counts = _compute_image_counts_per_sample(
+                local_prompts_tensor,
+                self.gen_model,
+                orig_tpi,
+                already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
+            )
+
         max_new_tokens = max(generate_config.max_new_tokens, 1)
         completions = []
 
@@ -468,13 +557,13 @@ class ParallelGenerationService(GenerationServiceBase):
             actual_chunk_size = len(local_prompts_tensor)
 
         for chunk_start in range(0, len(local_prompts_tensor), actual_chunk_size):
-            chunk_prompts = local_prompts_tensor[chunk_start: chunk_start + actual_chunk_size]
-            chunk_mask = attention_mask[chunk_start: chunk_start + actual_chunk_size]
+            chunk_end = min(chunk_start + actual_chunk_size, len(local_prompts_tensor))
+            chunk_prompts = local_prompts_tensor[chunk_start: chunk_end]
+            chunk_mask = attention_mask[chunk_start: chunk_end]
 
-            if pixel_values is not None:
-                chunk_pixel_values = pixel_values[chunk_start: chunk_start + actual_chunk_size]
-            else:
-                chunk_pixel_values = None
+            chunk_pixel_values = _slice_pixel_values_by_indices(
+                pixel_values, img_counts, list(range(chunk_start, chunk_end))
+            )
 
             out_ids, _ = batch_generate(
                 model=self.gen_model,
@@ -785,10 +874,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                 prompt_ids, _ = batch_repeat_image_tok(prompt_ids, tokens_per_image, None)
                 tokens_per_image = -1
 
-            attention_mask = (prompt_ids != pad_token_id).long()
-            if (attention_mask == 0).all():
-                attention_mask[:, -1] = 1
-
+            attention_mask = build_left_pad_attention_mask(prompt_ids, pad_token_id)
             prompt_len = prompt_ids.shape[1]
             max_new_tokens = max(generate_config.max_new_tokens, 1)
 
@@ -866,10 +952,22 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             if pixel_values is not None:
                 pixel_values = pixel_values.to(gen_device)
 
+            orig_tpi = tokens_per_image
+            did_expand = False
             if tokens_per_image is not None and tokens_per_image > 1:
                 from .utils import batch_repeat_image_tok
                 prompt_ids, _ = batch_repeat_image_tok(prompt_ids, tokens_per_image, None)
                 tokens_per_image = -1
+                did_expand = True
+
+            img_counts = None
+            if pixel_values is not None:
+                img_counts = _compute_image_counts_per_sample(
+                    prompt_ids,
+                    gen_model,
+                    orig_tpi,
+                    already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
+                )
 
             batch_size = prompt_ids.shape[0]
             current_prompts = prompt_ids
@@ -909,6 +1007,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                     attention_mask = torch.ones((1, 1), dtype=torch.long, device=gen_device)
                     local_remaining_max_tokens = 1
                     active_pixel_values = None
+                    active_img_counts = None
                     cur_prompt_len = 1
                 else:
                     active_prompts = current_prompts[active_indices]
@@ -919,17 +1018,12 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         active_prompts = active_prompts[:, first_valid_idx[0]:]
 
                     cur_prompt_len = active_prompts.shape[1]
-                    active_pixel_values = None
-                    if pixel_values is not None:
-                        if pixel_values.shape[0] == batch_size:
-                            active_pixel_values = pixel_values[active_indices]
-                        else:
-                            active_pixel_values = pixel_values
+                    active_pixel_values = _slice_pixel_values_by_indices(
+                        pixel_values, img_counts, active_indices
+                    )
+                    active_img_counts = [img_counts[i] for i in active_indices] if img_counts is not None else None
 
-                    attention_mask = (active_prompts != pad_token_id).long()
-
-                    if (attention_mask == 0).all():
-                        attention_mask[:, -1] = 1
+                    attention_mask = build_left_pad_attention_mask(active_prompts, pad_token_id)
 
                     # 计算活跃样本的最大剩余预算，避免生成步数超出预算限制
                     max_active_budget = max(
@@ -945,11 +1039,12 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                 if 0 < actual_chunk_size < active_prompts.shape[0]:
                     all_outputs = []
                     for chunk_start in range(0, active_prompts.shape[0], actual_chunk_size):
-                        chunk_prompts = active_prompts[chunk_start: chunk_start + actual_chunk_size]
-                        chunk_mask = attention_mask[chunk_start: chunk_start + actual_chunk_size]
-                        chunk_pixel_values = None
-                        if active_pixel_values is not None:
-                            chunk_pixel_values = active_pixel_values[chunk_start: chunk_start + actual_chunk_size]
+                        chunk_end = min(chunk_start + actual_chunk_size, active_prompts.shape[0])
+                        chunk_prompts = active_prompts[chunk_start: chunk_end]
+                        chunk_mask = attention_mask[chunk_start: chunk_end]
+                        chunk_pixel_values = _slice_pixel_values_by_indices(
+                            active_pixel_values, active_img_counts, list(range(chunk_start, chunk_end))
+                        )
 
                         chunk_out, _ = batch_generate(
                             model=gen_model,
@@ -1012,7 +1107,13 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                             continue
 
                         new_tokens = outputs[local_idx, cur_prompt_len:]
-                        valid_new_tokens = new_tokens[new_tokens != pad_token_id].tolist()
+                        if new_tokens.numel() > 0:
+                            valid_mask = build_completion_mask(
+                                new_tokens.unsqueeze(0), tokenizer.end, pad_token_id
+                            )[0]
+                            valid_new_tokens = new_tokens[valid_mask].tolist()
+                        else:
+                            valid_new_tokens = []
 
                         rem_budget = max(max_completion_budget - len(trajectories[global_idx]), 0)
                         if len(valid_new_tokens) >= rem_budget:
@@ -1108,12 +1209,15 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
 
                     remaining_capacity = max_completion_budget - len(trajectories[idx])
                     next_prompt_len = unpadded_prompt.size(0) + len(valid_new_tokens) + len(feedback_tokens)
+                    model_cfg = getattr(gen_model, "config", None)
+                    max_pos_emb = getattr(model_cfg, "max_position_embeddings", None)
+                    exceeds_max_pos = (max_pos_emb is not None and next_prompt_len >= max_pos_emb)
 
                     # 若追加环境反馈后将耗尽完成预算或达到最大序列长度，
                     # 说明模型在下一轮已无法继续生成任何动作 Token，此时不应将该段悬空 feedback
                     # 塞入 trajectories 尾部（避免污染 completion_ids 长度并导致 PPO GAE Bootstrap 对齐错位），
                     # 直接终止该样本。
-                    if remaining_capacity <= 0 or len(feedback_tokens) >= remaining_capacity:
+                    if remaining_capacity <= 0 or len(feedback_tokens) >= remaining_capacity or exceeds_max_pos:
                         loop_dones[idx] = True
                         next_prompts_list[idx] = torch.tensor([pad_token_id], dtype=torch.long, device=gen_device)
                         continue

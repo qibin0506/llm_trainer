@@ -4,7 +4,7 @@ import torch
 from llm_model import VlmModel, KVCache
 
 from .tools import TrainerTools
-from .utils import autocast, batch_repeat_image_tok, calc_position_ids
+from .utils import autocast, batch_repeat_image_tok, calc_position_ids, build_left_pad_attention_mask
 
 
 def _find_longest_common_prefix(tokens: torch.Tensor) -> int:
@@ -196,7 +196,8 @@ def _generate(
         tokens, _ = batch_repeat_image_tok(tokens, tokens_per_image)
 
     pad_token_id = TrainerTools().tokenizer.pad
-    attention_mask = (tokens != pad_token_id).to(device=device, dtype=torch.long)
+    attention_mask = build_left_pad_attention_mask(tokens, pad_token_id).to(device=device, dtype=torch.long)
+    prompt_position_ids = calc_position_ids(attention_mask)
 
     batch_size = tokens.shape[0]
     prompt_len = tokens.shape[1]
@@ -231,11 +232,13 @@ def _generate(
         for i in range(max_new_tokens):
             actual_gen_len = i + 1
             current_attention_mask = full_attention_mask[:, :prompt_len + i]
+            current_position_ids = prompt_position_ids if i == 0 else (prompt_position_ids[:, -1:] + i)
 
             with autocast(TrainerTools().parallel.device_type):
                 result = model(
                     current_tokens,
                     attention_mask=current_attention_mask,
+                    position_ids=current_position_ids,
                     past_key_values=kv_cache,
                     use_cache=True,
                     pixel_values=pixel_values if i == 0 else None
@@ -440,7 +443,7 @@ def batch_generate(
     end_token = TrainerTools().tokenizer.end
     pad_token_id = TrainerTools().tokenizer.pad
 
-    if suppress_pad_token and pad_token_id is not None:
+    if suppress_pad_token and pad_token_id is not None and pad_token_id != end_token:
         if suppress_tokens is None:
             suppress_tokens = [pad_token_id]
         elif pad_token_id not in suppress_tokens:

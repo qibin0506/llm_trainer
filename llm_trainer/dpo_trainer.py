@@ -222,8 +222,17 @@ class DPOTrainer(BaseTrainer):
                         rejected_inputs: torch.Tensor = raw_rejected_inputs.to(TrainerTools().parallel.device)
                         rejected_labels: torch.Tensor = batch_data['rejected_labels'].to(TrainerTools().parallel.device)
 
-                        chosen_attention_masks: torch.Tensor = self._calc_attention_mask(chosen_inputs)
-                        rejected_attention_masks: torch.Tensor = self._calc_attention_mask(rejected_inputs)
+                        chosen_attention_masks = batch_data.get('chosen_attention_mask', None)
+                        if chosen_attention_masks is not None:
+                            chosen_attention_masks = chosen_attention_masks.to(TrainerTools().parallel.device)
+                        else:
+                            chosen_attention_masks = self._calc_attention_mask(chosen_inputs)
+
+                        rejected_attention_masks = batch_data.get('rejected_attention_mask', None)
+                        if rejected_attention_masks is not None:
+                            rejected_attention_masks = rejected_attention_masks.to(TrainerTools().parallel.device)
+                        else:
+                            rejected_attention_masks = self._calc_attention_mask(rejected_inputs)
 
                         # 在batch维度concat
                         # [chosen, chosen, reject, reject]

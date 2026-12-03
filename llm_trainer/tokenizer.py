@@ -4,6 +4,7 @@ import os
 import torch
 from nano_tokenizer import NanoTokenizer
 
+
 class Tokenizer:
     def __init__(self):
         self.tokenizer = NanoTokenizer(os.environ['TOKEN_DIR'])
@@ -61,7 +62,7 @@ class Tokenizer:
         # [x,x,x]
         return self.tokenizer.encode(text)
 
-    def batch_encode(self, text: List[str], padding = False) -> List[List[int]]:
+    def batch_encode(self, text: List[str], padding=False) -> List[List[int]]:
         pad_id = self.pad if self.pad is not None else 0
         return self.tokenizer.batch_encode(
             text, padding, False, pad_id, self.text_pad
@@ -115,7 +116,7 @@ class Tokenizer:
             role = conversation['role']
             if role in support_roles:
                 content = conversation.get('content', '')
-                
+
                 # 处理 tool / tool_response 角色 (放入 <user><tool_response>...</tool_response></s>)
                 if role in ('tool', 'tool_response'):
                     if not content.startswith(self.text_tool_response_start):
@@ -126,7 +127,7 @@ class Tokenizer:
                 # 处理 assistant 角色
                 if role == 'assistant':
                     # 1. 优先处理工具调用 tool_call
-                    if 'tool_call' in conversation:
+                    if conversation.get('tool_call'):
                         tc_content = conversation['tool_call']
                         if not tc_content.startswith(self.text_tool_call_start):
                             tc_content = f"{self.text_tool_call_start}\n{tc_content}\n{self.text_tool_call_end}"
@@ -134,10 +135,10 @@ class Tokenizer:
                     else:
                         # 2. 普通内容生成，判断是否需要加 <answer>
                         if (
-                            add_answer_tag_for_assistant
-                            and content
-                            and not content.startswith(self.text_tool_call_start)
-                            and not content.startswith(self.text_answer_start)
+                                add_answer_tag_for_assistant
+                                and content
+                                and not content.startswith(self.text_tool_call_start)
+                                and not content.startswith(self.text_answer_start)
                         ):
                             body = f"{self.text_answer_start}{content}{self.text_answer_end}"
                         else:

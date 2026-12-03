@@ -179,7 +179,7 @@ class DsFp16Config:
     initial_scale_power: int = 16
     hysteresis: int = 2
     min_loss_scale: int = 1
-    fp16_opt_level: Optional[str] = 'O2'
+    fp16_opt_level: Optional[str] = None
 
 
 @dataclass(kw_only=True)
@@ -257,7 +257,7 @@ class OptimConfig:
     optim_type: str = 'adam'
     auto_optimize_optimizer: bool = True
     enable_lr_scheduler: bool = False
-    initial_lr: float
+    initial_lr: float = 1e-4
     weight_decay: Optional[float] = None
     betas: Optional[Tuple[float, float]] = None
     warmup_iters: Optional[int] = None

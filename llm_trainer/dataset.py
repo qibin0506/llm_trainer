@@ -183,7 +183,9 @@ class SFTDataset(Dataset):
             inputs = inputs[:self.block_size]
             if self.tokens_per_image != -1 and image_tag:
                 actual_img_tokens = (inputs == image_tok).sum().item()
-                if actual_img_tokens % self.tokens_per_image != 0:
+                if actual_img_tokens == 0:
+                    image_tag = None
+                elif actual_img_tokens % self.tokens_per_image != 0:
                     valid_len = actual_img_tokens - (actual_img_tokens % self.tokens_per_image)
                     if valid_len == 0:
                         inputs = inputs[inputs != image_tok]

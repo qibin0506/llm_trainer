@@ -376,53 +376,51 @@ def _reset_zero3_state_machine(model: nn.Module) -> None:
 
 
 # 必须在 maybe_gather_lm_head_ctx 后面 import
-from .loss import ChunkedLogProbFunction, ChunkedLMLoss
+from .loss import ChunkedLMLoss, ChunkedLogProb
 
 
-def _check_tied_embeddings_zero3_warning(origin_model: nn.Module, unwrapped: nn.Module, func_name: str):
-    if not isinstance(TrainerTools().parallel, DsParallel):
+def _register_fused_external_params(fused_module: nn.Module, lm_head: Optional[nn.Module]):
+    """
+    将 lm_head 的 weight/bias 通过 deepspeed.zero.register_external_parameter 注册为
+    fused_module 的外部参数，由 DeepSpeed ZeRO-3 ParameterCoordinator 的模块前/反向钩子
+    原生负责收集与释放，确保 AccumulateGrad 与梯度归约完成后再释放分片，并原生兼容 tie_word_embeddings。
+    """
+    if lm_head is None:
+        return
+    try:
+        import deepspeed
+    except ImportError:
         return
 
-    if hasattr(origin_model, "zero_optimization_stage"):
-        is_zero3 = (origin_model.zero_optimization_stage() == 3)
-    else:
-        is_zero3 = any(hasattr(p, "ds_id") for p in unwrapped.parameters())
+    weight = getattr(lm_head, "weight", None)
+    if isinstance(weight, nn.Parameter):
+        deepspeed.zero.register_external_parameter(fused_module, weight)
 
-    if not is_zero3:
-        return
-
-    lm_head = getattr(unwrapped, "lm_head", None)
-    embed_tokens = getattr(unwrapped, "embed_tokens", None)
-    is_tied = False
-    if lm_head is not None and embed_tokens is not None:
-        if getattr(lm_head, "weight", None) is getattr(embed_tokens, "weight", None):
-            is_tied = True
-    if not is_tied and hasattr(unwrapped, "config") and getattr(unwrapped.config, "tie_word_embeddings", False):
-        is_tied = True
-
-    if is_tied:
-        from .log import Logger
-        Logger.std_log(
-            f"[Warning] [ZeRO-3 & Fused Head Conflict] Model has `tie_word_embeddings=True` (lm_head.weight is embed_tokens.weight) "
-            f"while DeepSpeed ZeRO-3 is enabled. `{func_name}` manually gathers and partitions lm_head.weight during "
-            f"fused computation, which can conflict with DeepSpeed Parameter Coordinator's lifecycle tracking for embed_tokens. "
-            f"If encountering ZeRO-3 partition state mismatch, assertions or hang, consider untying embeddings or disabling fused head."
-        )
+    bias = getattr(lm_head, "bias", None)
+    if isinstance(bias, nn.Parameter):
+        deepspeed.zero.register_external_parameter(fused_module, bias)
 
 
 def add_fused_loss_head(model: nn.Module, chunk_size: int):
     """
     在模型被 DeepSpeed Engine 包装之前对 model.forward 进行 Monkey-Patch，
+    并将 ChunkedLMLoss 挂载为正式子模块并声明 lm_head 外部参数，
     实现主干前向与分块 Loss (ChunkedCrossEntropy / KD) 计算的闭环封装。
     """
     unwrapped = unwrap_model(model)
     unwrapped._fused_loss_chunk_size = chunk_size
-    _check_tied_embeddings_zero3_warning(model, unwrapped, "add_fused_loss_head")
     if getattr(unwrapped, "_has_fused_loss_head", False):
+        if hasattr(unwrapped, "_fused_loss_module"):
+            unwrapped._fused_loss_module.chunk_size = chunk_size
         return unwrapped
 
+    lm_head = getattr(unwrapped, "lm_head", None)
+    assert lm_head is not None, "Model must have lm_head for fused loss computation"
+
     original_forward = unwrapped.forward
-    chunked_loss_fn = ChunkedLMLoss(chunk_size=chunk_size)
+    fused_loss_module = ChunkedLMLoss(chunk_size=chunk_size)
+    unwrapped._fused_loss_module = fused_loss_module
+    _register_fused_external_params(fused_loss_module, lm_head)
 
     @functools.wraps(original_forward)
     def _fused_loss_forward(
@@ -451,9 +449,10 @@ def add_fused_loss_head(model: nn.Module, chunk_size: int):
         outputs = original_forward(*args, return_logits=False, **kwargs)
         hidden_states = outputs["hidden_states"]
 
-        chunked_loss_fn.chunk_size = curr_chunk_size
-        total_loss, ce_loss = chunked_loss_fn(
-            hidden_states=hidden_states,
+        self._fused_loss_module.chunk_size = curr_chunk_size
+        # hidden_states 必须作为位置参数传入，确保 DeepSpeed ZeRO-3 的 forward_pre_hook 正确挂载 PostBackwardFunctionModule
+        total_loss, ce_loss = self._fused_loss_module(
+            hidden_states,
             lm_head_weight=lm_head.weight,
             labels=labels,
             lm_head_bias=getattr(lm_head, "bias", None),
@@ -477,6 +476,7 @@ def add_fused_loss_head(model: nn.Module, chunk_size: int):
 def add_fused_log_prob_head(model: nn.Module, chunk_size: int, vocab_chunk_size: Optional[int] = None):
     """
     在模型被 DeepSpeed Engine 包装之前对 model.forward 进行 Monkey-Patch，
+    并将 ChunkedLogProb 挂载为正式子模块并声明 lm_head 外部参数，
     实现主干前向与分块 LogProbs (ChunkedLogProbFunction) 计算的闭环封装。
     - 无条件执行 masked_scatter，保证全 -100 微批次在反向传播中保持计算图连通，彻底消除 ZeRO-3 死锁；
     - 优先使用 completion_mask 决定 completion 区域的 labels，防止 pad_token_id == eos_token_id 时首个 EOS 被 att_mask 误置为 -100。
@@ -484,11 +484,19 @@ def add_fused_log_prob_head(model: nn.Module, chunk_size: int, vocab_chunk_size:
     unwrapped = unwrap_model(model)
     unwrapped._fused_log_prob_chunk_size = chunk_size
     unwrapped._fused_log_prob_vocab_chunk_size = vocab_chunk_size
-    _check_tied_embeddings_zero3_warning(model, unwrapped, "add_fused_log_prob_head")
     if getattr(unwrapped, "_has_fused_log_prob_head", False):
+        if hasattr(unwrapped, "_fused_log_prob_module"):
+            unwrapped._fused_log_prob_module.chunk_size = chunk_size
+            unwrapped._fused_log_prob_module.vocab_chunk_size = vocab_chunk_size
         return unwrapped
 
+    lm_head = getattr(unwrapped, "lm_head", None)
+    assert lm_head is not None, "Model must have lm_head for fused log_probs computation"
+
     original_forward = unwrapped.forward
+    fused_log_prob_module = ChunkedLogProb(chunk_size=chunk_size, vocab_chunk_size=vocab_chunk_size)
+    unwrapped._fused_log_prob_module = fused_log_prob_module
+    _register_fused_external_params(fused_log_prob_module, lm_head)
 
     @functools.wraps(original_forward)
     def _fused_log_prob_forward(
@@ -529,58 +537,53 @@ def add_fused_log_prob_head(model: nn.Module, chunk_size: int, vocab_chunk_size:
                 inp_ids = args[0]
             if inp_ids is not None:
                 labels = inp_ids.clone()
-                labels[:, :-comp_len] = -100
-                if completion_mask is not None:
-                    # 当显式提供 completion_mask (如 loss_mask) 时，直接由 completion_mask 决定有效位置，
-                    # 避免 pad_token_id == eos_token_id 时首个 EOS token 被 att_mask == 0 提前抹为 -100
-                    labels[:, -comp_len:] = labels[:, -comp_len:].masked_fill(~completion_mask.bool(), -100)
+                if comp_len == 0:
+                    labels.fill_(-100)
                 else:
-                    att_mask = kwargs.get("attention_mask", None)
-                    if att_mask is None and len(args) > 1 and isinstance(args[1], torch.Tensor):
-                        att_mask = args[1]
-                    if att_mask is not None:
-                        labels[:, -comp_len:] = labels[:, -comp_len:].masked_fill(att_mask[:, -comp_len:] == 0, -100)
+                    labels[:, :-comp_len] = -100
+                    if completion_mask is not None:
+                        # 当显式提供 completion_mask (如 loss_mask) 时，直接由 completion_mask 决定有效位置，
+                        # 避免 pad_token_id == eos_token_id 时首个 EOS token 被 att_mask == 0 提前抹为 -100
+                        labels[:, -comp_len:] = labels[:, -comp_len:].masked_fill(~completion_mask.bool(), -100)
+                    else:
+                        att_mask = kwargs.get("attention_mask", None)
+                        if att_mask is None and len(args) > 1 and isinstance(args[1], torch.Tensor):
+                            att_mask = args[1]
+                        if att_mask is not None:
+                            labels[:, -comp_len:] = labels[:, -comp_len:].masked_fill(att_mask[:, -comp_len:] == 0, -100)
             else:
                 raise ValueError("input_ids must be provided to compute completion log_probs")
         elif labels is not None and comp_len is not None:
             labels = labels.clone()
-            # 必须同步屏蔽 Prompt 区域，防止外部传入完整 labels 时 Prompt 区域误参与 ChunkedLogProb 计算
-            labels[:, :-comp_len] = -100
-            if completion_mask is not None:
-                labels[:, -comp_len:] = labels[:, -comp_len:].masked_fill(~completion_mask.bool(), -100)
+            if comp_len == 0:
+                labels.fill_(-100)
+            else:
+                # 必须同步屏蔽 Prompt 区域，防止外部传入完整 labels 时 Prompt 区域误参与 ChunkedLogProb 计算
+                labels[:, :-comp_len] = -100
+                if completion_mask is not None:
+                    labels[:, -comp_len:] = labels[:, -comp_len:].masked_fill(~completion_mask.bool(), -100)
 
         assert labels is not None, "labels must be provided or derivable in fused log_probs mode"
 
-        # 直接切片后用 mask 索引（布尔索引自动返回连续张量，避免全量 [B, S-1, H] .contiguous() 显存拷贝）
         hidden = hidden_states[:, :-1, :]
         shift_labels = labels[:, 1:]
 
-        weight = lm_head.weight
-        bias = getattr(lm_head, "bias", None)
-        vocab_size = weight.ds_shape[0] if hasattr(weight, "ds_shape") else weight.size(0)
-        mask = (shift_labels != -100) & (shift_labels >= 0) & (shift_labels < vocab_size)
-
-        with maybe_gather_lm_head_ctx(weight, bias):
-            per_token_logps = ChunkedLogProbFunction.apply(
-                hidden[mask],
-                weight,
-                bias,
-                shift_labels[mask],
-                curr_chunk_size,
-                -100,
-                temperature,
-                curr_vocab_chunk_size,
-            )
-
-        # 即使当前 rank 的 mask 全为 False (per_token_logps 形状为 [0])，也必须保持 full_log_probs 连接到
-        # ChunkedLogProbFunctionBackward，确保 backward 时所有 rank 同步进入 maybe_gather_lm_head_ctx，杜绝 NCCL 死锁
-        full_log_probs = per_token_logps.new_zeros(shift_labels.shape).masked_scatter(mask, per_token_logps)
+        self._fused_log_prob_module.chunk_size = curr_chunk_size
+        self._fused_log_prob_module.vocab_chunk_size = curr_vocab_chunk_size
+        # hidden 必须作为位置参数传入，确保 DeepSpeed ZeRO-3 的 forward_pre_hook 正确挂载 PostBackwardFunctionModule
+        full_log_probs = self._fused_log_prob_module(
+            hidden,
+            lm_head_weight=lm_head.weight,
+            targets=shift_labels,
+            lm_head_bias=getattr(lm_head, "bias", None),
+            temperature=temperature,
+        )
 
         fused_outputs = dict(outputs)
         if not output_hidden_states:
             fused_outputs["hidden_states"] = None
         if comp_len is not None:
-            fused_outputs["log_probs"] = full_log_probs[:, -comp_len:]
+            fused_outputs["log_probs"] = full_log_probs[:, :0] if comp_len == 0 else full_log_probs[:, -comp_len:]
         else:
             fused_outputs["log_probs"] = full_log_probs
 

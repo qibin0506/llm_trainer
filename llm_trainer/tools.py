@@ -18,8 +18,6 @@ _SUPPORT_DTYPE = ['auto', 'bf16', 'fp16', 'fp32']
 class TrainerTools:
     def __init__(self):
         if not hasattr(TrainerTools, "_first_init"):
-            TrainerTools._first_init = True
-
             self.parallel = self._new_parallel()
             self.tokenizer = Tokenizer()
 
@@ -32,6 +30,7 @@ class TrainerTools:
                             and not isinstance(self.parallel, DsParallel))
 
             Logger.std_log(f'world_size={self.parallel.world_size}, use_amp={self.use_amp}')
+            TrainerTools._first_init = True
 
     def _new_parallel(self):
         parallel_type = os.environ.get('PARALLEL_TYPE')
@@ -111,30 +110,36 @@ def estimate_data_size(
     return sum(file_sizes)
 
 
+def _extract_submodel_weights_from_ppo(ppo_weights: dict, sub_prefix: str) -> dict:
+    if isinstance(ppo_weights, dict) and 'model_state_dict' in ppo_weights:
+        state_dict = ppo_weights['model_state_dict']
+    else:
+        state_dict = ppo_weights
+
+    extracted = {}
+    module_prefix = f'module.{sub_prefix}'
+    for k, v in state_dict.items():
+        if k.startswith(sub_prefix):
+            extracted[k[len(sub_prefix):]] = v
+        elif k.startswith(module_prefix):
+            extracted[k[len(module_prefix):]] = v
+
+    if not extracted:
+        raise KeyError(
+            f"No keys starting with '{sub_prefix}' (or '{module_prefix}') found in ppo_weights."
+        )
+
+    return extracted
+
+
 def extract_policy_weights_from_ppo(model_config, ppo_weights):
-    from llm_model import LlmModel
-    from .ppo_trainer import PolicyAndValueModelWrapper, ValueModel
-
-    policy_model = LlmModel(model_config)
-    value_model = ValueModel(LlmModel(model_config))
-
-    wrapper = PolicyAndValueModelWrapper(policy_model, value_model)
-    wrapper.load_state_dict(ppo_weights)
-
-    return wrapper.policy_model.state_dict()
+    """从 PPO 联合权重中按前缀提取 Policy 模型权重（兼容 LLM 与 VLM，无需实例化模型）。"""
+    return _extract_submodel_weights_from_ppo(ppo_weights, 'policy_model.')
 
 
 def extract_value_weights_from_ppo(model_config, ppo_weights):
-    from llm_model import LlmModel
-    from .ppo_trainer import PolicyAndValueModelWrapper, ValueModel
-
-    policy_model = LlmModel(model_config)
-    value_model = ValueModel(LlmModel(model_config))
-
-    wrapper = PolicyAndValueModelWrapper(policy_model, value_model)
-    wrapper.load_state_dict(ppo_weights)
-
-    return wrapper.value_model.state_dict()
+    """从 PPO 联合权重中按前缀提取 Value 模型权重（兼容 LLM 与 VLM，无需实例化模型）。"""
+    return _extract_submodel_weights_from_ppo(ppo_weights, 'value_model.')
 
 
 def compute_lr_scheduler_steps(

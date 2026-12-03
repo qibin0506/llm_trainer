@@ -31,7 +31,8 @@ from .utils import (
     _build_data_loader_config,
     fold_rewards_to_preceding_action,
     build_completion_mask,
-    _masked_var
+    _masked_var,
+    build_left_pad_attention_mask
 )
 from .checkpoint import (
     save_checkpoint,
@@ -245,10 +246,20 @@ class PPOTrainer(BaseTrainer):
     def _config_optim(self, model, initial_lr):
         policy_config = self.train_config.optim_config
         value_config = self.ppo_config.value_optim_config if self.ppo_config.value_optim_config else policy_config
-        optim_cls = self._get_optim_cls(policy_config)
+
+        if policy_config.optim_type != value_config.optim_type:
+            if not ({policy_config.optim_type, value_config.optim_type} <= {'muon', 'adam'}):
+                raise ValueError(
+                    f"Unsupported heterogeneous optimizer combination for Policy ({policy_config.optim_type}) "
+                    f"and Value ({value_config.optim_type}). Policy and Value share a single optimizer engine; "
+                    f"supported combinations are homogeneous ('adam'/'lion'/'muon') or 'muon' + 'adam'."
+                )
+
+        is_muon = (policy_config.optim_type == 'muon' or value_config.optim_type == 'muon')
+        adam_source_config = policy_config if policy_config.optim_type != 'muon' else value_config
+        optim_cls = self._get_optim_cls(adam_source_config if is_muon else policy_config)
         policy_data = self._build_optimizer_param_groups(model.policy_model, policy_config, name_prefix="policy")
         value_data = self._build_optimizer_param_groups(model.value_model, value_config, name_prefix="value")
-        is_muon = (policy_config.optim_type == 'muon' or value_config.optim_type == 'muon')
 
         # 记录 Policy 与 Value 模型可训练参数的内存 ID，以便在 DeepSpeed 等包装器重构参数组并丢失 'name' 属性时精准恢复
         self._policy_param_ids = {id(p) for p in model.policy_model.parameters() if p.requires_grad}
@@ -273,14 +284,17 @@ class PPOTrainer(BaseTrainer):
             self._num_policy_groups = sum(1 for o in self._orig_group_owners if o == "policy")
             self._num_value_groups = sum(1 for o in self._orig_group_owners if o == "value")
 
-            muon_wd = policy_config.muon_weight_decay
+            # 优先从实际启用了 optim_type == 'muon' 的配置读取 Muon 默认超参，避免非 Muon 侧配置覆盖
+            muon_configs = [c for c in (policy_config, value_config) if c.optim_type == 'muon']
+            primary_muon_cfg = muon_configs[0]
+
+            muon_wd = primary_muon_cfg.muon_weight_decay
             if muon_wd is None:
-                muon_wd = policy_config.weight_decay if policy_config.weight_decay is not None else 0.01
+                muon_wd = primary_muon_cfg.weight_decay if primary_muon_cfg.weight_decay is not None else 0.01
 
             if self.is_ds:
-                unified_momentum = policy_config.muon_momentum if policy_config.muon_momentum is not None else (
-                    value_config.muon_momentum if value_config.muon_momentum is not None else 0.95
-                )
+                self._warn_ds_muon_unsupported_options(policy_config, value_config)
+                unified_momentum = primary_muon_cfg.muon_momentum if primary_muon_cfg.muon_momentum is not None else 0.95
                 for group in all_muon_groups:
                     if group.get("momentum") != unified_momentum:
                         if TrainerTools().parallel.is_main_process:
@@ -300,14 +314,14 @@ class PPOTrainer(BaseTrainer):
             return MuonWithAdamW(
                 muon_params=all_muon_groups,
                 adamw_params=all_adamw_groups,
-                muon_lr=policy_config.muon_lr if policy_config.muon_lr is not None else 0.02,
-                muon_momentum=policy_config.muon_momentum if policy_config.muon_momentum is not None else 0.95,
+                muon_lr=primary_muon_cfg.muon_lr if primary_muon_cfg.muon_lr is not None else 0.02,
+                muon_momentum=primary_muon_cfg.muon_momentum if primary_muon_cfg.muon_momentum is not None else 0.95,
                 muon_weight_decay=muon_wd,
-                muon_ns_steps=policy_config.muon_ns_steps if policy_config.muon_ns_steps is not None else 5,
-                muon_adjust_lr_fn=policy_config.muon_adjust_lr_fn,
-                adamw_lr=policy_config.initial_lr,
-                adamw_betas=policy_config.betas if policy_config.betas is not None else (0.9, 0.95),
-                adamw_weight_decay=policy_config.weight_decay if policy_config.weight_decay is not None else 0.01,
+                muon_ns_steps=primary_muon_cfg.muon_ns_steps if primary_muon_cfg.muon_ns_steps is not None else 5,
+                muon_adjust_lr_fn=primary_muon_cfg.muon_adjust_lr_fn,
+                adamw_lr=adam_source_config.initial_lr,
+                adamw_betas=adam_source_config.betas if adam_source_config.betas is not None else (0.9, 0.95),
+                adamw_weight_decay=adam_source_config.weight_decay if adam_source_config.weight_decay is not None else 0.01,
                 adamw_cls=optim_cls
             )
         else:
@@ -603,7 +617,10 @@ class PPOTrainer(BaseTrainer):
             has_next_action = has_next_action | is_action
 
         returns = advantages + values
-        return advantages * action_mask.float(), returns * action_mask.float()
+        return (
+            torch.where(action_mask, advantages, torch.zeros_like(advantages)),
+            torch.where(action_mask, returns, torch.zeros_like(returns)),
+        )
 
     def _compute_log_probs_and_values(
             self,
@@ -744,11 +761,12 @@ class PPOTrainer(BaseTrainer):
 
         padded_prompt_ids = left_pad_sequence(prompt_ids, padding_value=pad_token_id)
         padded_prompt_ids = padded_prompt_ids.to(device)
-        prompt_masks = self._calc_attention_mask(padded_prompt_ids)
+        prompt_masks = build_left_pad_attention_mask(padded_prompt_ids, pad_token_id).bool()
         prompt_len = padded_prompt_ids.shape[1]
         max_new_tokens = max(1, self.ppo_config.generate_config.max_new_tokens)
 
         external_gen_mask = None
+        comp_lens_tensor = None
         dones_list = None
         feedbacks_list = None
         padded_gen_masks = []
@@ -799,8 +817,10 @@ class PPOTrainer(BaseTrainer):
 
                 max_comp_len = min(max_comp_len, max_new_tokens)
 
+                comp_lens = []
                 for idx, comp in enumerate(completion_ids_list):
                     comp = comp[:max_comp_len]
+                    comp_lens.append(len(comp))
                     pad_len = max_comp_len - len(comp)
                     padded_completions.append(comp + [pad_token_id] * pad_len)
 
@@ -809,11 +829,13 @@ class PPOTrainer(BaseTrainer):
                         padded_gen_masks.append(g_mask + [False] * pad_len)
 
                 completion_ids = torch.tensor(padded_completions, dtype=torch.long, device=device)
+                comp_lens_tensor = torch.tensor(comp_lens, dtype=torch.long, device=device)
                 if padded_gen_masks:
                     external_gen_mask = torch.tensor(padded_gen_masks, dtype=torch.bool, device=device)
 
                 if dones is None:
-                    dones = torch.any(completion_ids == eos_token_id, dim=1)
+                    valid_pos = torch.arange(completion_ids.size(1), device=device).unsqueeze(0) < comp_lens_tensor.unsqueeze(1)
+                    dones = torch.any((completion_ids == eos_token_id) & valid_pos, dim=1)
 
                 full_ids = torch.cat([padded_prompt_ids, completion_ids], dim=1)
 
@@ -859,13 +881,15 @@ class PPOTrainer(BaseTrainer):
                             dist.all_reduce(max_comp_len_t, op=dist.ReduceOp.MAX)
                             max_comp_len = int(max_comp_len_t.item())
 
-                        if max_comp_len == 0:
+                        is_empty_completion = (max_comp_len == 0)
+                        if is_empty_completion:
                             if TrainerTools().parallel.is_main_process:
                                 Logger.std_log(
                                     "[Warning] All sequences generated 0 new tokens (empty completion). "
                                     "Padding completion length to 1 with pad_token_id to prevent negative slice crash."
                                 )
                             max_comp_len = 1
+                            comp_lens_tensor = torch.zeros(padded_prompt_ids.size(0), dtype=torch.long, device=device)
                             chunk_completions = [
                                 torch.full((comp.size(0), 1), pad_token_id, dtype=torch.long, device=device)
                                 for comp in chunk_completions
@@ -885,13 +909,17 @@ class PPOTrainer(BaseTrainer):
                             unwrapped_model.train()
                         else:
                             unwrapped_model.eval()
-                dones = torch.any(completion_ids == eos_token_id, dim=1)
+                    if is_empty_completion:
+                        dones = torch.zeros(completion_ids.size(0), dtype=torch.bool, device=device)
+                    else:
+                        dones = torch.any(completion_ids == eos_token_id, dim=1)
 
         return {
             'prompt_ids': prompt_ids,
             'gt_answer_ids': gt_answer_ids,
             'padded_prompt_ids': padded_prompt_ids,
             'completion_ids': completion_ids,
+            'comp_lens': comp_lens_tensor,
             'full_ids': full_ids,
             'dones': dones,
             'dones_list': dones_list,
@@ -960,16 +988,24 @@ class PPOTrainer(BaseTrainer):
         padded_gen_masks = sample_data['padded_gen_masks']
 
         eos_token_id = TrainerTools().tokenizer.end
+        comp_lens = sample_data.get('comp_lens', None)
         if external_gen_mask is not None:
-            # 多轮 Agent 模式沿用原 external_gen_mask 逻辑
-            completion_pad_mask = (completion_ids != pad_token_id)
+            # 多轮 Agent 模式：按真实轨迹长度构造连续掩码，兼容 pad_token_id == eos_token_id
+            if comp_lens is not None:
+                max_comp_len = completion_ids.size(1)
+                completion_pad_mask = torch.arange(max_comp_len, device=device).unsqueeze(0) < comp_lens.unsqueeze(1)
+            else:
+                completion_pad_mask = (completion_ids != pad_token_id)
             loss_mask = completion_pad_mask & external_gen_mask
         else:
             # 单轮模式：使用精准的 EOS 截断与 pad==eos 保护
             loss_mask = build_completion_mask(completion_ids, eos_token_id, pad_token_id)
+            if comp_lens is not None:
+                valid_pos = torch.arange(completion_ids.size(1), device=device).unsqueeze(0) < comp_lens.unsqueeze(1)
+                loss_mask = loss_mask & valid_pos
             completion_pad_mask = loss_mask
 
-        prompt_masks = self._calc_attention_mask(padded_prompt_ids)
+        prompt_masks = build_left_pad_attention_mask(padded_prompt_ids, pad_token_id).bool()
         full_attention_mask = torch.cat([prompt_masks, completion_pad_mask], dim=1)
 
         total_samples = full_ids.size(0)
@@ -987,25 +1023,38 @@ class PPOTrainer(BaseTrainer):
             can_skip_policy = bool(skip_tensor.item() == 1)
 
         with torch.no_grad():
-            with autocast(TrainerTools().parallel.device_type):
-                old_log_probs, value_output, ref_log_probs_completion = self._evaluate_rollout_model(
-                    full_ids=full_ids,
-                    full_attention_mask=full_attention_mask,
-                    completion_ids=completion_ids,
-                    loss_mask=loss_mask,
-                    can_skip_policy=can_skip_policy
-                )
+            orig_training = self.train_model.training
+            self.train_model.eval()
+            try:
+                with autocast(TrainerTools().parallel.device_type):
+                    old_log_probs, value_output, ref_log_probs_completion = self._evaluate_rollout_model(
+                        full_ids=full_ids,
+                        full_attention_mask=full_attention_mask,
+                        completion_ids=completion_ids,
+                        loss_mask=loss_mask,
+                        can_skip_policy=can_skip_policy
+                    )
+            finally:
+                if orig_training:
+                    self.train_model.train()
 
             rewards = torch.zeros_like(completion_ids, dtype=torch.float32, device=device)
 
 
 
             if self.ppo_config.kl_beta > 0.0 and ref_log_probs_completion is not None and old_log_probs is not None:
-                logr = ref_log_probs_completion.float() - old_log_probs.float()
-                kl = -logr if self.ppo_config.kl_estimator == "k1" else (logr.exp() - 1) - logr
+                valid_bool = loss_mask.bool()
+                logr = torch.where(
+                    valid_bool,
+                    ref_log_probs_completion.float() - old_log_probs.float(),
+                    torch.zeros_like(old_log_probs, dtype=torch.float32),
+                )
+                logr = torch.clamp(logr, min=-20.0, max=20.0)
+                kl = -logr if self.ppo_config.kl_estimator == "k1" else (logr.exp() - 1.0) - logr
+                kl = torch.where(valid_bool, kl, torch.zeros_like(kl))
                 kl_rewards = -self.ppo_config.kl_beta * kl
-                rewards += kl_rewards.to(rewards.dtype) * loss_mask
-                ref_kl_mean = (kl * loss_mask.float()).sum() / loss_mask.float().sum().clamp(min=1.0)
+                rewards += torch.where(valid_bool, kl_rewards.to(rewards.dtype), torch.zeros_like(rewards))
+                ref_kl_mean = kl.sum() / loss_mask.float().sum().clamp(min=1.0)
             else:
                 ref_kl_mean = torch.tensor(0.0, device=device)
 
@@ -1056,7 +1105,7 @@ class PPOTrainer(BaseTrainer):
                 has_eos = (last_action_tokens == eos_token_id) & valid_indices_mask
             else:
                 # 单轮模式：只要 completion 中包含 eos_token_id 即视为正常结束
-                has_eos = torch.any(completion_ids == eos_token_id, dim=1)
+                has_eos = torch.any((completion_ids == eos_token_id) & loss_mask, dim=1)
 
             if env_rewards_tensor.dim() == 2:
                 # 2D 逐 Token / 分步稠密序列奖励 [batch_size, seq_len]
@@ -1211,7 +1260,7 @@ class PPOTrainer(BaseTrainer):
         advantages_whitened = torch.masked_fill(advantages_whitened, ~loss_mask, 0.0)
 
         input_ids = torch.cat((prompt_ids, completion_ids), dim=1)
-        prompt_masks = self._calc_attention_mask(prompt_ids)
+        prompt_masks = build_left_pad_attention_mask(prompt_ids, TrainerTools().tokenizer.pad).bool()
         attention_mask = torch.cat((prompt_masks, completion_pad_mask), dim=1)
 
         ppo_stats = {
@@ -1286,7 +1335,7 @@ class PPOTrainer(BaseTrainer):
                     )
 
                     with torch.no_grad():
-                        value_mean = (mb_values * mb_loss_mask).sum() / mb_loss_mask.sum().clamp(min=1.0)
+                        value_mean = (current_values.detach() * mb_loss_mask).sum() / mb_loss_mask.sum().clamp(min=1.0)
                         return_mean = (mb_returns * mb_loss_mask).sum() / mb_loss_mask.sum().clamp(min=1.0)
                         value_error = value_mean - return_mean
                         completion_len = mb_loss_mask.sum(dim=-1).float().mean()

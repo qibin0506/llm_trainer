@@ -24,7 +24,8 @@ from .utils import (
     calc_position_ids,
     empty_cache,
     fold_rewards_to_preceding_action,
-    build_completion_mask
+    build_completion_mask,
+    build_left_pad_attention_mask
 )
 from .checkpoint import save_checkpoint, save_steps, restore_rng_state_dict
 from .partition_utils import unwrap_model_for_generation, zero3_trace_guard, add_fused_log_prob_head
@@ -437,10 +438,11 @@ class GRPOTrainer(BaseTrainer):
 
         # [batch*group_size, max_prompt_len]
         padded_prompt_ids = padded_prompt_ids.repeat_interleave(group_size, 0)
-        prompt_masks = self._calc_attention_mask(padded_prompt_ids)
+        prompt_masks = build_left_pad_attention_mask(padded_prompt_ids, pad_token_id).bool()
         max_new_tokens = max(1, self.grpo_config.generate_config.max_new_tokens)
 
         external_gen_mask = None
+        comp_lens_tensor = None
         dones_list = None
         feedbacks_list = None
         padded_gen_masks = []
@@ -484,8 +486,10 @@ class GRPOTrainer(BaseTrainer):
 
                 max_comp_len = min(max_comp_len, max_new_tokens)
 
+                comp_lens = []
                 for idx, comp in enumerate(completion_ids_list):
                     comp = comp[:max_comp_len]
+                    comp_lens.append(len(comp))
                     pad_len = max_comp_len - len(comp)
                     padded_completions.append(comp + [pad_token_id] * pad_len)
 
@@ -494,6 +498,7 @@ class GRPOTrainer(BaseTrainer):
                         padded_gen_masks.append(g_mask + [False] * pad_len)
 
                 completion_ids = torch.tensor(padded_completions, dtype=torch.long, device=device)
+                comp_lens_tensor = torch.tensor(comp_lens, dtype=torch.long, device=device)
                 if padded_gen_masks:
                     external_gen_mask = torch.tensor(padded_gen_masks, dtype=torch.bool, device=device)
 
@@ -538,13 +543,15 @@ class GRPOTrainer(BaseTrainer):
                             dist.all_reduce(max_comp_len_t, op=dist.ReduceOp.MAX)
                             max_comp_len = int(max_comp_len_t.item())
 
-                        if max_comp_len == 0:
+                        is_empty_completion = (max_comp_len == 0)
+                        if is_empty_completion:
                             if TrainerTools().parallel.is_main_process:
                                 Logger.std_log(
                                     "[Warning] All sequences generated 0 new tokens (empty completion). "
                                     "Padding completion length to 1 with pad_token_id to prevent negative slice crash."
                                 )
                             max_comp_len = 1
+                            comp_lens_tensor = torch.zeros(padded_prompt_ids.size(0), dtype=torch.long, device=device)
                             chunk_completions = [
                                 torch.full((comp.size(0), 1), pad_token_id, dtype=torch.long, device=device)
                                 for comp in chunk_completions
@@ -556,7 +563,10 @@ class GRPOTrainer(BaseTrainer):
                             for comp in chunk_completions
                         ]
                         completion_ids = torch.cat(padded_comps, dim=0)
-                        dones_list = torch.any(completion_ids == TrainerTools().tokenizer.end, dim=1).cpu().tolist()
+                        if is_empty_completion:
+                            dones_list = [False] * completion_ids.size(0)
+                        else:
+                            dones_list = torch.any(completion_ids == TrainerTools().tokenizer.end, dim=1).cpu().tolist()
 
                         TrainerTools().parallel.wait('rollout')
                     finally:
@@ -569,6 +579,7 @@ class GRPOTrainer(BaseTrainer):
             'padded_prompt_ids': padded_prompt_ids,
             'prompt_masks': prompt_masks,
             'completion_ids': completion_ids,
+            'comp_lens': comp_lens_tensor,
             'external_gen_mask': external_gen_mask,
             'dones_list': dones_list,
             'feedbacks_list': feedbacks_list,
@@ -593,13 +604,21 @@ class GRPOTrainer(BaseTrainer):
         device = TrainerTools().parallel.device
 
         eos_token_id = TrainerTools().tokenizer.end
+        comp_lens = sample_data.get('comp_lens', None)
         if external_gen_mask is not None:
-            # 多轮 Agent 模式沿用原 external_gen_mask 逻辑
-            completion_pad_mask = (completion_ids != pad_token_id)
+            # 多轮 Agent 模式：按真实轨迹长度构造连续掩码，兼容 pad_token_id == eos_token_id
+            if comp_lens is not None:
+                max_comp_len = completion_ids.size(1)
+                completion_pad_mask = torch.arange(max_comp_len, device=device).unsqueeze(0) < comp_lens.unsqueeze(1)
+            else:
+                completion_pad_mask = (completion_ids != pad_token_id)
             loss_mask = completion_pad_mask & external_gen_mask
         else:
-            # 单轮模式：使用精准的 EOS 截断与 pad==eos 保护
+            # 单轮模式：使用精准的 EOS 截断与 pad==eos 保护；若有 comp_lens 则同步截断有效长度
             loss_mask = build_completion_mask(completion_ids, eos_token_id, pad_token_id)
+            if comp_lens is not None:
+                valid_pos = torch.arange(completion_ids.size(1), device=device).unsqueeze(0) < comp_lens.unsqueeze(1)
+                loss_mask = loss_mask & valid_pos
             completion_pad_mask = loss_mask
 
         input_ids = torch.cat([padded_prompt_ids, completion_ids], dim=1)
@@ -620,11 +639,17 @@ class GRPOTrainer(BaseTrainer):
             if can_skip_rollout_forward:
                 old_log_probs = None
             else:
-                with autocast(TrainerTools().parallel.device_type):
-                    old_log_probs, _ = self._compute_completion_log_probs(
-                        self.train_model, input_ids, attention_mask, completion_ids,
-                        completion_mask=loss_mask, batch_size=eval_batch_size
-                    )
+                orig_training = self.train_model.training
+                self.train_model.eval()
+                try:
+                    with autocast(TrainerTools().parallel.device_type):
+                        old_log_probs, _ = self._compute_completion_log_probs(
+                            self.train_model, input_ids, attention_mask, completion_ids,
+                            completion_mask=loss_mask, batch_size=eval_batch_size
+                        )
+                finally:
+                    if orig_training:
+                        self.train_model.train()
 
             if self.ref_model:
                 with autocast(TrainerTools().parallel.device_type):
@@ -683,8 +708,8 @@ class GRPOTrainer(BaseTrainer):
             )
             has_eos = (last_action_tokens == eos_token_id) & valid_indices_mask
         else:
-            # 单轮模式：只要 completion 中包含 eos_token_id 即视为正常结束
-            has_eos = torch.any(completion_ids == eos_token_id, dim=1)
+            # 单轮模式：仅在有效 loss_mask 范围内判定是否包含 eos_token_id
+            has_eos = torch.any((completion_ids == eos_token_id) & loss_mask, dim=1)
 
         if self.grpo_config.missing_eos_penalty is not None:
             penalty = self.grpo_config.missing_eos_penalty
@@ -898,8 +923,11 @@ class GRPOTrainer(BaseTrainer):
                     with torch.no_grad():
                         fp32_log_probs = log_probs.float()
                         fp32_mask = mb_loss_mask.float()
+                        valid_bool = mb_loss_mask.bool()
+                        mask_denom = fp32_mask.sum().clamp(min=1.0)
 
-                        mean_nll = -(fp32_log_probs * fp32_mask).sum() / fp32_mask.sum().clamp(min=1.0)
+                        safe_fp32_log_probs = torch.where(valid_bool, fp32_log_probs, torch.zeros_like(fp32_log_probs))
+                        mean_nll = -safe_fp32_log_probs.sum() / mask_denom
                         completion_len = fp32_mask.sum(dim=-1).mean()
 
                     if aux_loss is not None:
@@ -908,14 +936,24 @@ class GRPOTrainer(BaseTrainer):
                         aux_loss = torch.tensor(0.0, device=loss.device, dtype=loss.dtype)
 
                     with torch.no_grad():
-                        step_log_ratio = fp32_log_probs - mb_old_log_probs.float()
-                        step_approx_kl = (torch.exp(step_log_ratio) - step_log_ratio - 1)
-                        approx_kl = (step_approx_kl * fp32_mask).sum() / fp32_mask.sum().clamp(min=1.0)
+                        step_log_ratio = torch.where(
+                            valid_bool, fp32_log_probs - mb_old_log_probs.float(), torch.zeros_like(fp32_log_probs)
+                        )
+                        step_log_ratio = torch.clamp(step_log_ratio, min=-20.0, max=20.0)
+                        step_approx_kl = torch.where(
+                            valid_bool, torch.exp(step_log_ratio) - step_log_ratio - 1.0, torch.zeros_like(fp32_log_probs)
+                        )
+                        approx_kl = step_approx_kl.sum() / mask_denom
 
                         if mb_ref_log_probs is not None:
-                            ref_log_ratio = mb_ref_log_probs.float() - fp32_log_probs
-                            ref_kl = (torch.exp(ref_log_ratio) - ref_log_ratio - 1)
-                            ref_kl = (ref_kl * fp32_mask).sum() / fp32_mask.sum().clamp(min=1.0)
+                            ref_log_ratio = torch.where(
+                                valid_bool, mb_ref_log_probs.float() - fp32_log_probs, torch.zeros_like(fp32_log_probs)
+                            )
+                            ref_log_ratio = torch.clamp(ref_log_ratio, min=-20.0, max=20.0)
+                            ref_kl_per_token = torch.where(
+                                valid_bool, torch.exp(ref_log_ratio) - ref_log_ratio - 1.0, torch.zeros_like(fp32_log_probs)
+                            )
+                            ref_kl = ref_kl_per_token.sum() / mask_denom
                         else:
                             ref_kl = torch.tensor(0.0, device=loss.device)
 

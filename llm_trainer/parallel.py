@@ -157,7 +157,18 @@ class DsParallel(Parallel):
             raise ImportError("DeepSpeed not installed.")
 
         super().__init__(init_process_group=False)
-        if self._use_parallel and not dist.is_initialized():
+        if not dist.is_initialized():
+            if not self._use_parallel:
+                import socket
+                os.environ.setdefault("RANK", "0")
+                os.environ.setdefault("LOCAL_RANK", "0")
+                os.environ.setdefault("WORLD_SIZE", "1")
+                os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+                if "MASTER_PORT" not in os.environ:
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+                        s.bind(("", 0))
+                        os.environ["MASTER_PORT"] = str(s.getsockname()[1])
+                atexit.register(self._cleanup_process_group)
             deepspeed.init_distributed(dist_backend=self.dist_backend)
 
     def process(
@@ -181,7 +192,7 @@ class DsParallel(Parallel):
         model, optim, _, _ = deepspeed.initialize(
             model=model,
             optimizer=optimizer,
-            dist_init_required=False,
+            dist_init_required=not dist.is_initialized(),
             config_params=kwargs
         )
 

@@ -91,12 +91,18 @@ def is_bf16_supported(device: Optional[Union[str, torch.device, torch.Tensor]] =
 
     if device_type == 'cuda':
         if hasattr(torch.cuda, 'is_bf16_supported'):
-            return torch.cuda.is_bf16_supported()
+            try:
+                return torch.cuda.is_bf16_supported(including_emulation=False)
+            except TypeError:
+                try:
+                    return torch.cuda.is_bf16_supported() and torch.cuda.get_device_capability()[0] >= 8
+                except Exception:
+                    return False
         else:
             try:
                 device_cap = torch.cuda.get_device_capability()
                 return device_cap[0] >= 8
-            except:
+            except Exception:
                 return False
 
     if device_type == 'mlu':
@@ -304,7 +310,6 @@ def batch_repeat_image_tok(
             new_tok, _ = repeat_image_tok(token_seq, tokens_per_image)
             new_tokens_list.append(new_tok)
 
-    # 使用 pad_sequence 进行动态左对齐/右对齐填充，替代直接 torch.stack
     max_len = max(t.size(0) for t in new_tokens_list)
     padded_tokens = []
     padded_masks = []
@@ -312,7 +317,6 @@ def batch_repeat_image_tok(
     for i, t in enumerate(new_tokens_list):
         pad_size = max_len - t.size(0)
         if pad_size > 0:
-            # 自回归生成要求左侧填充 (Left-Padding)，保证序列末尾对齐与 KV Cache / logits[:, -1, :] 采样正确
             padded_tokens.append(F.pad(t, (pad_size, 0), value=pad_id))
             if has_mask:
                 padded_masks.append(F.pad(new_masks_list[i], (pad_size, 0), value=0))
@@ -329,41 +333,36 @@ def batch_repeat_image_tok(
     return ret_tokens, None
 
 
+def build_left_pad_attention_mask(tokens: torch.Tensor, pad_token_id: int) -> torch.Tensor:
+    mask = ((tokens != pad_token_id).cumsum(dim=1) > 0).long()
+    if mask.shape[1] > 0:
+        all_zero = (mask == 0).all(dim=1)
+        if all_zero.any():
+            mask[all_zero, -1] = 1
+    return mask
+
+
 def pretrain_collate_fn(batch_data):
     # [[x,x,x], [y,y,y]]
     pad_id = TrainerTools().tokenizer.pad
+    lengths = torch.tensor([len(x) for x in batch_data], dtype=torch.long)
     inputs = pad_sequence(batch_data, batch_first=True, padding_value=pad_id)
     # crossEntropy默认的ignore_index是-100
     labels = pad_sequence(batch_data, batch_first=True, padding_value=-100)
-    # 在 CPU 侧提前判定当前 Batch 是否包含 Padding，避免在模型 forward 中对 GPU 张量调用 bool(attention_mask.all()) 触发同步阻塞
-    has_padding = bool((inputs == pad_id).any().item())
+    max_len = inputs.size(1)
+    attention_mask = torch.arange(max_len).unsqueeze(0) < lengths.unsqueeze(1)
+    has_padding = bool((lengths < max_len).any().item())
 
-    # inputs, labels
     return {
         'inputs': inputs,
         'labels': labels,
+        'attention_mask': attention_mask,
         'has_padding': has_padding
     }
 
 
 def get_sft_collate_fn(mask_prompt: bool):
     def sft_collate_fn(batch_data):
-        """
-        如果是sft，则不计算prompt部分的loss, 例如：
-        logits: [USER]你好[BOT]我好[SEP]
-        labels: [USER]你好[BOT]我好[SEP]
-
-        shift_logits: [USER]你好[BOT]我好
-        shift_labels: 你好[BOT]我好[SEP]
-
-        mask_labels: mask mask mask mask 我好[SEP]
-            * mask=-100和pad一样
-
-
-        多轮对话场景
-        [USER]你好[BOT]我好[SEP][USER]很好[BOT]不好[SEP]
-        mask: mask mask mask mask 我好[SEP] mask mask mask mask 不好[SEP]
-        """
         batch_train_data = []
         image_tags = []
         for item in batch_data:
@@ -371,11 +370,12 @@ def get_sft_collate_fn(mask_prompt: bool):
             image_tags.append(item.get('image_tag'))
 
         pad_id = TrainerTools().tokenizer.pad
-        # [[x,x,x], [y,y,y]]
+        lengths = torch.tensor([len(x) for x in batch_train_data], dtype=torch.long)
         inputs = pad_sequence(batch_train_data, batch_first=True, padding_value=pad_id)
-        # crossEntropy默认的ignore_index是-100
         labels = pad_sequence(batch_train_data, batch_first=True, padding_value=-100)
-        has_padding = bool((inputs == pad_id).any().item())
+        max_len = inputs.size(1)
+        attention_mask = torch.arange(max_len).unsqueeze(0) < lengths.unsqueeze(1)
+        has_padding = bool((lengths < max_len).any().item())
 
         if mask_prompt:
             labels = _mask_prompt(labels)
@@ -383,6 +383,7 @@ def get_sft_collate_fn(mask_prompt: bool):
         return {
             'inputs': inputs,
             'labels': labels,
+            'attention_mask': attention_mask,
             'image_tags': image_tags,
             'has_padding': has_padding
         }
@@ -392,11 +393,12 @@ def get_sft_collate_fn(mask_prompt: bool):
 
 def get_dpo_collate_fn(mask_prompt: bool):
     def dpo_collate_fn(batch_data):
-        # batch_data: [{'chosen': chosen, 'rejected': rejected}, {'chosen': chosen, 'rejected': rejected}]
         chosen_inputs = []
         chosen_labels = []
         rejected_inputs = []
         rejected_labels = []
+        chosen_lengths = []
+        rejected_lengths = []
 
         max_len = 0
         for key in ['chosen', 'rejected']:
@@ -405,10 +407,12 @@ def get_dpo_collate_fn(mask_prompt: bool):
         pad_id = TrainerTools().tokenizer.pad
         for item in batch_data:
             chosen_sequence = item['chosen']
+            chosen_lengths.append(len(chosen_sequence))
             chosen_inputs.append(chosen_sequence + [pad_id] * (max_len - len(chosen_sequence)))
             chosen_labels.append(chosen_sequence + [-100] * (max_len - len(chosen_sequence)))
 
             rejected_sequence = item['rejected']
+            rejected_lengths.append(len(rejected_sequence))
             rejected_inputs.append(rejected_sequence + [pad_id] * (max_len - len(rejected_sequence)))
             rejected_labels.append(rejected_sequence + [-100] * (max_len - len(rejected_sequence)))
 
@@ -422,13 +426,20 @@ def get_dpo_collate_fn(mask_prompt: bool):
         if mask_prompt:
             rejected_labels = _mask_dpo_prompt(rejected_labels)
 
-        has_padding = bool(((chosen_inputs == pad_id).any() or (rejected_inputs == pad_id).any()).item())
+        chosen_lens_t = torch.tensor(chosen_lengths, dtype=torch.long)
+        rejected_lens_t = torch.tensor(rejected_lengths, dtype=torch.long)
+        pos = torch.arange(max_len).unsqueeze(0)
+        chosen_attention_mask = pos < chosen_lens_t.unsqueeze(1)
+        rejected_attention_mask = pos < rejected_lens_t.unsqueeze(1)
+        has_padding = bool(((chosen_lens_t < max_len).any() or (rejected_lens_t < max_len).any()).item())
 
         return {
             'chosen_inputs': chosen_inputs,
             'chosen_labels': chosen_labels,
+            'chosen_attention_mask': chosen_attention_mask,
             'rejected_inputs': rejected_inputs,
             'rejected_labels': rejected_labels,
+            'rejected_attention_mask': rejected_attention_mask,
             'has_padding': has_padding
         }
 
@@ -917,7 +928,8 @@ def _build_deepspeed_kwargs(
         fp16_dict = {'enabled': True}
         if ds_config.fp16_config is not None:
             fp16_dict.update({
-                k: v for k, v in asdict(ds_config.fp16_config).items() if v is not None and k != 'enabled'
+                k: v for k, v in asdict(ds_config.fp16_config).items()
+                if v is not None and k not in ('enabled', 'fp16_opt_level')
             })
         kwargs['fp16'] = fp16_dict
 

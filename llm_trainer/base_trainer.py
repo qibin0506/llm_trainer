@@ -192,6 +192,12 @@ class BaseTrainer:
                     if isinstance(state_dict, dict) and 'model_state_dict' in state_dict:
                         state_dict = state_dict['model_state_dict']
 
+            if exclude_prefixes:
+                state_dict = {
+                    k: v for k, v in state_dict.items()
+                    if not any(k.startswith(ex) for ex in exclude_prefixes)
+                }
+
             if prefixes:
                 mapped_state_dict = {}
                 for k, v in state_dict.items():
@@ -200,12 +206,6 @@ class BaseTrainer:
                         if prefix and k.startswith(prefix):
                             mapped_state_dict[k[len(prefix):]] = v
                 state_dict = mapped_state_dict
-
-            if exclude_prefixes:
-                state_dict = {
-                    k: v for k, v in state_dict.items()
-                    if not any(k.startswith(ex) for ex in exclude_prefixes)
-                }
 
             valid_keys = []
             if TrainerTools().parallel.is_main_process:
@@ -337,6 +337,7 @@ class BaseTrainer:
                 muon_wd = optim_config.weight_decay if optim_config.weight_decay is not None else 0.01
 
             if self.is_ds:
+                self._warn_ds_muon_unsupported_options(optim_config)
                 ds_muon = _get_ds_muon(all_raw_groups)
 
                 if ds_muon is None:
@@ -365,6 +366,23 @@ class BaseTrainer:
                 weight_decay=optim_config.weight_decay if optim_config.weight_decay is not None else (
                     0.015 if optim_config.optim_type == 'lion' else 0.01)
             )
+
+    def _warn_ds_muon_unsupported_options(self, *optim_configs):
+        if not self.is_ds or not TrainerTools().parallel.is_main_process:
+            return
+        for cfg in optim_configs:
+            if cfg is None or cfg.optim_type != 'muon':
+                continue
+            if cfg.muon_ns_steps is not None and cfg.muon_ns_steps != 5:
+                Logger.std_log(
+                    f"[Warning] DeepSpeed built-in Muon hardcodes ns_steps=5 and ignores "
+                    f"muon_ns_steps={cfg.muon_ns_steps}."
+                )
+            if cfg.muon_adjust_lr_fn is not None and cfg.muon_adjust_lr_fn != 'original':
+                Logger.std_log(
+                    f"[Warning] DeepSpeed built-in Muon hardcodes original LR scaling (sqrt(max(1, A/B))) "
+                    f"and does not support muon_adjust_lr_fn='{cfg.muon_adjust_lr_fn}'."
+                )
 
     def _get_optim_cls(self, optim_config: Optional[OptimConfig] = None):
         if optim_config is None:
@@ -430,6 +448,8 @@ class BaseTrainer:
             }
             if use_muon:
                 g["momentum"] = momentum
+                g["ns_steps"] = optim_config.muon_ns_steps if optim_config.muon_ns_steps is not None else 5
+                g["adjust_lr_fn"] = optim_config.muon_adjust_lr_fn
             if optim_config.betas is not None:
                 g["betas"] = optim_config.betas
             else:
@@ -447,7 +467,9 @@ class BaseTrainer:
             for name, param in module.named_parameters():
                 if not param.requires_grad:
                     continue
-                if any(kw in name.lower() for kw in no_decay_keywords) or param.ndim <= 1:
+                orig_shape = getattr(param, "ds_shape", param.shape)
+                param_ndim = len(orig_shape)
+                if any(kw in name.lower() for kw in no_decay_keywords) or param_ndim <= 1:
                     no_decay_params.append(param)
                 else:
                     decay_params.append(param)
@@ -470,12 +492,14 @@ class BaseTrainer:
         for name, param in module.named_parameters():
             if not param.requires_grad:
                 continue
-            is_2d = (param.ndim == 2)
+            orig_shape = getattr(param, "ds_shape", param.shape)
+            param_ndim = len(orig_shape)
+            is_2d = (param_ndim == 2)
             is_special = any(kw in name.lower() for kw in adam_keywords)
             if is_2d and not is_special:
                 muon_params.append(param)
             else:
-                if "bias" in name.lower() or "norm" in name.lower():
+                if "bias" in name.lower() or "norm" in name.lower() or param_ndim <= 1:
                     adam_no_decay_params.append(param)
                 else:
                     adam_decay_params.append(param)
@@ -1008,8 +1032,13 @@ class BaseTrainer:
 
                         try:
                             inputs, labels = inputs.to(TrainerTools().parallel.device), labels.to(TrainerTools().parallel.device)
-                            attention_mask = self._calc_attention_mask(inputs)
                             pixel_values = self._get_pixel_values(batch_data)
+
+                            attention_mask = batch_data.get('attention_mask', None)
+                            if attention_mask is not None:
+                                attention_mask = attention_mask.to(TrainerTools().parallel.device)
+                            else:
+                                attention_mask = self._calc_attention_mask(inputs)
 
                             with autocast(TrainerTools().parallel.device_type):
                                 total_loss_unscaled, ce_loss, aux_loss = self._step_forward_and_loss(

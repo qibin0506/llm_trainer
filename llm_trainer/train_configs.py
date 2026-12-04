@@ -88,10 +88,10 @@ class DsZeROConfig:
     """
     stage: int
     allgather_partitions: Optional[bool] = True
-    allgather_bucket_size: Optional[int] = 5e8
+    allgather_bucket_size: Optional[int] = int(5e8)
     overlap_comm: Optional[bool] = True
     reduce_scatter: Optional[bool] = True
-    reduce_bucket_size: Optional[Union[str, int]] = 5e8
+    reduce_bucket_size: Optional[Union[str, int]] = int(5e8)
     contiguous_gradients: Optional[bool] = True
     ignore_unused_parameters: Optional[bool] = True
     communication_data_type: Optional[str] = None  # "fp16" or "bf16"
@@ -144,11 +144,11 @@ class DsZero3Config(DsZeROConfig):
         save_muon_momentum_buffer_in_memory (`Optional[bool]`): ZeRO-3 下使用 Muon 时，将动量缓冲区常驻内存（配合 NVMe offload 极大提升性能）
     """
     stage: int = field(default=3, init=False)
-    sub_group_size: Optional[int] = 1e9
+    sub_group_size: Optional[int] = int(1e9)
     stage3_prefetch_bucket_size: Optional[Union[str, int]] = 'auto'
     stage3_param_persistence_threshold: Optional[Union[str, int]] = 'auto'
-    stage3_max_live_parameters: Optional[int] = 1e9
-    stage3_max_reuse_distance: Optional[int] = 1e9
+    stage3_max_live_parameters: Optional[int] = int(1e9)
+    stage3_max_reuse_distance: Optional[int] = int(1e9)
     stage3_gather_16bit_weights_on_model_save: Optional[bool] = True
     memory_efficient_linear: Optional[bool] = True
     offload_optimizer: Optional[DsOffloadConfig] = None

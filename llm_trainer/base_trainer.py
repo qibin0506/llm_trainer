@@ -201,10 +201,12 @@ class BaseTrainer:
             if prefixes:
                 mapped_state_dict = {}
                 for k, v in state_dict.items():
+                    mapped_state_dict[k] = v
                     for prefix in prefixes:
-                        mapped_state_dict[prefix + k] = v
-                        if prefix and k.startswith(prefix):
-                            mapped_state_dict[k[len(prefix):]] = v
+                        if prefix:
+                            mapped_state_dict[prefix + k] = v
+                            if k.startswith(prefix):
+                                mapped_state_dict[k[len(prefix):]] = v
                 state_dict = mapped_state_dict
 
             valid_keys = []
@@ -256,7 +258,7 @@ class BaseTrainer:
                             if TrainerTools().parallel.world_size > 1:
                                 tmp_tensor = buf.data.to(TrainerTools().parallel.device).contiguous()
                                 torch.distributed.broadcast(tmp_tensor, src=0)
-                                buf.data.copy_(tmp_tensor.to(buf.device, non_blocking=True))
+                                buf.data.copy_(tmp_tensor.to(buf.device, non_blocking=False))
             else:
                 target_model.load_state_dict(state_dict, strict=False)
 
@@ -397,7 +399,7 @@ class BaseTrainer:
             import deepspeed
             if ('zero_optimization' in self.parallel_kwargs
                     and 'offload_optimizer' in self.parallel_kwargs['zero_optimization']
-                    and self.parallel_kwargs['zero_optimization']['offload_optimizer']['device'] == 'cpu'):
+                    and self.parallel_kwargs['zero_optimization']['offload_optimizer'].get('device') in ('cpu', 'nvme')):
                 if torch.cuda.is_available():
                     if optim_config.optim_type == 'lion':
                         if version.parse(importlib.metadata.version("deepspeed")) >= version.parse('0.17.6'):
@@ -574,8 +576,15 @@ class BaseTrainer:
         load_checkpoint(
             self.train_model,
             optimizer=self.optimizer,
-            device=TrainerTools().parallel.device
+            device=TrainerTools().parallel.device,
+            scaler=self.scaler
         )
+        # 若续训时修改了 gradient_accumulation_steps，将 DeepSpeed 内部 micro_steps 对齐到边界，避免与窗口计数错位
+        if self.is_ds and hasattr(self.train_model, 'micro_steps'):
+            if self.train_model.micro_steps % self.gradient_accumulation_steps != 0:
+                self.train_model.micro_steps = (
+                        getattr(self.train_model, 'global_steps', 0) * self.gradient_accumulation_steps
+                )
 
     def _apply_restore_ckpt(self):
         steps_dict = load_steps()
@@ -985,7 +994,7 @@ class BaseTrainer:
 
                 while current_batch_idx < batch_count_per_file:
                     window_end = min(
-                        (current_batch_idx // self.gradient_accumulation_steps + 1) * self.gradient_accumulation_steps,
+                        current_batch_idx + self.gradient_accumulation_steps,
                         batch_count_per_file
                     )
                     window_size = window_end - current_batch_idx
@@ -1108,7 +1117,7 @@ class BaseTrainer:
                                 batches_accumulated = 0
 
                                 if 0 < self.train_config.save_interval <= global_steps_since_last_save:
-                                    save_checkpoint(model=self.train_model, optimizer=self.optimizer)
+                                    save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
                                     save_steps(
                                         epoch=epoch,
                                         file_idx=file_idx,
@@ -1158,7 +1167,7 @@ class BaseTrainer:
             self.resume_file_idx = 0
             self.resume_batch_idx = 0
 
-            save_checkpoint(model=self.train_model, optimizer=self.optimizer)
+            save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
             save_steps(
                 epoch=epoch + 1,
                 file_idx=0,

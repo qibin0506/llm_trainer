@@ -374,26 +374,26 @@ class GRPOTrainer(BaseTrainer):
             torch.zeros_like(rewards_tensor, dtype=torch.float32)
         )
 
-        # 1. 反向累积因果 Reward-to-Go：非动作 Token 仅透传未来回报
-        r2g = torch.zeros(batch_size, seq_len, device=device, dtype=torch.float32)
+        # 1. 反向累积因果 Reward-to-Go：非动作 Token 透传未来回报，已终止尾部自然为 0.0
+        causal_r2g = torch.zeros(batch_size, seq_len, device=device, dtype=torch.float32)
         running_r2g = torch.zeros(batch_size, device=device, dtype=torch.float32)
         for t in range(seq_len - 1, -1, -1):
             is_act = loss_mask[:, t]
             running_r2g = torch.where(is_act, masked_rewards[:, t] + gamma * running_r2g, running_r2g)
-            r2g[:, t] = torch.where(is_act, running_r2g, torch.zeros_like(running_r2g))
+            causal_r2g[:, t] = running_r2g
 
-        # 2. 组内归一化：针对因果未来时序回报计算组相对优势
-        r2g_by_group = r2g.view(-1, group_size, seq_len)
-        valid_mask_by_group = loss_mask.view(-1, group_size, seq_len) & (~torch.isnan(r2g_by_group))
+        # 2. 组内归一化：基于未清零的因果未来回报计算组相对优势
+        causal_r2g_by_group = causal_r2g.view(-1, group_size, seq_len)
+        is_not_nan = ~torch.isnan(causal_r2g_by_group)
+        valid_mask_by_group = loss_mask.view(-1, group_size, seq_len) & is_not_nan
 
-        # 对于已提前终止的短序列，在其终止后的未来时间步，其因果未来折现回报自然为 0.0。
-        # 严禁错误地使用末步单 Token 奖励 (r_L) 作为常数填充拉低基准，导致劣质长序列尾部获得虚假正优势。
-        fallback_r2g = torch.where(valid_mask_by_group, r2g_by_group, torch.zeros_like(r2g_by_group))
+        # 先基于原始 causal_r2g 过滤 NaN，避免被提前替换为 0.0 混入组基线；
+        # 已提前终止的短序列尾部 causal_r2g 自然为 0.0，未终止的环境反馈段则保留真实未来回报。
         has_any_valid = valid_mask_by_group.any(dim=-1, keepdim=True)
-        baseline_mask = (~torch.isnan(fallback_r2g)) & has_any_valid
+        baseline_mask = is_not_nan & has_any_valid
         valid_counts = baseline_mask.float().sum(dim=1, keepdim=True)
 
-        safe_r2g = torch.where(baseline_mask, fallback_r2g, torch.zeros_like(fallback_r2g))
+        safe_r2g = torch.where(baseline_mask, causal_r2g_by_group, torch.zeros_like(causal_r2g_by_group))
         group_means = safe_r2g.sum(dim=1, keepdim=True) / valid_counts.clamp(min=1.0)
         diff_sq = torch.where(
             baseline_mask,
@@ -410,13 +410,13 @@ class GRPOTrainer(BaseTrainer):
         if scale_rewards:
             # 仅对当前有效生成 Token 计算非零优势
             is_valid = (valid_counts >= 2) & (group_stds > 1e-6) & valid_mask_by_group
-            norm_adv = (r2g_by_group - group_means) / (group_stds + 1e-8)
-            advantages = torch.where(is_valid, norm_adv, torch.zeros_like(r2g_by_group))
+            norm_adv = (safe_r2g - group_means) / (group_stds + 1e-8)
+            advantages = torch.where(is_valid, norm_adv, torch.zeros_like(safe_r2g))
         else:
             advantages = torch.where(
                 (valid_counts >= 2) & valid_mask_by_group,
-                r2g_by_group - group_means,
-                torch.zeros_like(r2g_by_group)
+                safe_r2g - group_means,
+                torch.zeros_like(safe_r2g)
             )
 
         advantages = advantages.view(batch_size, seq_len)
@@ -1061,50 +1061,13 @@ class GRPOTrainer(BaseTrainer):
                     if TrainerTools().parallel.is_main_process:
                         Logger.std_log(f'[GRPO] Generating rollouts for batch {batch + 1}/{batch_count_per_file}...')
 
-                    # 生成数据 (阶段一：采样生成)
-                    sample_data = None
-                    sample_error = None
-
                     try:
+                        # 生成数据 (阶段一：采样生成)
                         sample_data = self._sample_rollout_completions(batch_data)
-                    except Exception as e:
-                        sample_error = e
-
-                    # 第一阶段跨卡同步：确保所有 Rank 采样生成均成功完成，防止部分卡崩溃引发后续 ZeRO-3 集合通信死锁
-                    if TrainerTools().parallel.parallel_train:
-                        has_sample_err = torch.tensor(1 if sample_error is not None else 0, device=TrainerTools().parallel.device, dtype=torch.int32)
-                        dist.all_reduce(has_sample_err, op=dist.ReduceOp.MAX)
-                        if has_sample_err.item() > 0:
-                            if sample_error is not None:
-                                self._on_exception(sample_error, epoch, batch)
-                            else:
-                                if TrainerTools().parallel.is_main_process:
-                                    Logger.std_log(f"[Warning] Rollout sampling failed on a peer rank in epoch {epoch}, batch {batch + 1}. Aborting to prevent collective deadlock.")
-                                raise RuntimeError(f"Rollout sampling failed on a peer rank in epoch {epoch}, batch {batch + 1}.")
-                    elif sample_error is not None:
-                        self._on_exception(sample_error, epoch, batch)
-
-                    # 评估数据 (阶段二：计算 LogProbs 与 奖励优势)
-                    rollout_data = None
-                    eval_error = None
-                    try:
+                        # 评估数据 (阶段二：计算 LogProbs 与 奖励优势)
                         rollout_data = self._evaluate_rollout_data(sample_data)
                     except Exception as e:
-                        eval_error = e
-
-                    # 第二阶段跨卡同步：确保所有 Rank 评估打分均成功完成
-                    if TrainerTools().parallel.parallel_train:
-                        has_eval_err = torch.tensor(1 if eval_error is not None else 0, device=TrainerTools().parallel.device, dtype=torch.int32)
-                        dist.all_reduce(has_eval_err, op=dist.ReduceOp.MAX)
-                        if has_eval_err.item() > 0:
-                            if eval_error is not None:
-                                self._on_exception(eval_error, epoch, batch)
-                            else:
-                                if TrainerTools().parallel.is_main_process:
-                                    Logger.std_log(f"[Warning] Rollout evaluation failed on a peer rank in epoch {epoch}, batch {batch + 1}. Aborting to prevent collective deadlock.")
-                                raise RuntimeError(f"Rollout evaluation failed on a peer rank in epoch {epoch}, batch {batch + 1}.")
-                    elif eval_error is not None:
-                        self._on_exception(eval_error, epoch, batch)
+                        self._on_exception(e, epoch, batch)
                     # end generate
 
                     try:
@@ -1152,7 +1115,7 @@ class GRPOTrainer(BaseTrainer):
                         )
 
                         if 0 < self.train_config.save_interval <= global_steps_since_last_save:
-                            save_checkpoint(model=self.train_model, optimizer=self.optimizer)
+                            save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
                             save_steps(
                                 epoch=epoch,
                                 file_idx=file_idx,
@@ -1193,7 +1156,7 @@ class GRPOTrainer(BaseTrainer):
             self.resume_file_idx = 0
             self.resume_batch_idx = 0
 
-            save_checkpoint(model=self.train_model, optimizer=self.optimizer)
+            save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
             save_steps(
                 epoch=epoch + 1,
                 file_idx=0,

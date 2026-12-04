@@ -101,7 +101,7 @@ def estimate_data_size(
             dataset = PretrainDataset(
                 file_dataset[idx],
                 block_size,
-                block_size
+                max(1, block_size - 1)
             )
             file_sizes.append(len(dataset))
 

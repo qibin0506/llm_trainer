@@ -98,6 +98,9 @@ class MuonOptim(torch.optim.Optimizer):
             adjust_lr_fn = group.get("adjust_lr_fn", None)
 
             for p in group["params"]:
+                if p.ndim != 2:
+                    raise ValueError(f"Muon only supports 2D parameters, got shape {tuple(p.shape)} (ndim={p.ndim})")
+
                 if p.grad is None:
                     continue
 
@@ -117,10 +120,8 @@ class MuonOptim(torch.optim.Optimizer):
                 else:
                     update = buf
 
-                effective_lr = lr
-                if update.ndim == 2:
-                    update = self.zeropower_via_newtonschulz5(update, steps=ns_steps)
-                    effective_lr = _adjust_lr(lr, adjust_lr_fn, update.shape)
+                update = self.zeropower_via_newtonschulz5(update, steps=ns_steps)
+                effective_lr = _adjust_lr(lr, adjust_lr_fn, update.shape)
 
                 if weight_decay != 0.0:
                     p.data.mul_(1.0 - lr * weight_decay)
@@ -182,10 +183,13 @@ class MuonWithAdamW(torch.optim.Optimizer):
         }
         super().__init__(param_groups, defaults)
 
+        num_muon_groups = len(self.muon_optim.param_groups) if self.muon_optim else 0
         if self.muon_optim:
             self.muon_optim.state = self.state
+            self.muon_optim.param_groups = self.param_groups[:num_muon_groups]
         if self.adamw_optim:
             self.adamw_optim.state = self.state
+            self.adamw_optim.param_groups = self.param_groups[num_muon_groups:]
 
     def step(self, closure=None):
         loss = None

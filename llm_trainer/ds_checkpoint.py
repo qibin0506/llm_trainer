@@ -39,18 +39,20 @@ def _save_ds_checkpoint(
     # 只在main rank上执行
     if TrainerTools().parallel.is_main_process:
         if extra_module is not None:
-            torch.save(extra_module.state_dict(), os.path.join(ckpt_dir, "extra_module_state_dict.pt"))
+            extra_path = os.path.join(ckpt_dir, "extra_module_state_dict.pt")
+            extra_tmp_path = f"{extra_path}.tmp"
+            torch.save(extra_module.state_dict(), extra_tmp_path)
+            os.replace(extra_tmp_path, extra_path)
 
-        # 最多保存多少checkpoint，默认为2
-        max_to_keep = int(os.environ.get('CKPT_MAX_TO_KEEP', '2'))
-        # 删除历史checkpoint
-        ckpt_paths = glob(os.path.join(ckpt_dir, "global_*"))
+        # 最多保存多少checkpoint，默认为2，且至少保留 1 份防止误删刚保存的最新目录
+        max_to_keep = max(1, int(os.environ.get('CKPT_MAX_TO_KEEP', '2')))
+        # 批量清理超出保留数量的历史checkpoint
+        ckpt_paths = sorted(glob(os.path.join(ckpt_dir, "global_*")), key=os.path.getmtime)
         if len(ckpt_paths) > max_to_keep:
-            # 按修改时间排序，找到最旧的目录
-            oldest_ckpt = sorted(ckpt_paths, key=os.path.getmtime)[0]
-            try:
-                shutil.rmtree(oldest_ckpt)
-            except OSError: ...
+            for old_ckpt in ckpt_paths[:-max_to_keep]:
+                try:
+                    shutil.rmtree(old_ckpt)
+                except OSError: ...
 
     TrainerTools().parallel.wait('remove old ds checkpoint')
 

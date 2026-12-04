@@ -25,7 +25,13 @@ from llm_model import LlmModel, ModelConfig, VLMConfig, VlmModel
 
 from .tools import TrainerTools
 from .train_configs import GenerateConfig
-from .utils import get_dtype, empty_cache, batch_repeat_image_tok, build_completion_mask, build_left_pad_attention_mask
+from .utils import (
+    get_dtype,
+    empty_cache,
+    batch_repeat_image_tok,
+    build_completion_mask,
+    build_left_pad_attention_mask
+)
 from .generate_utils import batch_generate, generate
 from .partition_utils import get_full_state_dict_on_rank0, unwrap_model,  unwrap_model_for_generation
 

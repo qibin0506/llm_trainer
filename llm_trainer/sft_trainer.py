@@ -3,10 +3,10 @@ from typing import Optional, Tuple, List
 import torch
 from torch.utils.data import Dataset
 
+from llm_model import VLMConfig, LlmModel, VlmModel
 from .base_trainer import BaseTrainer
 from .dataset import SFTDataset
 from .tools import TrainerTools
-from llm_model import VLMConfig, LlmModel, VlmModel
 from .train_configs import TrainConfig, GenerationService
 from .loss import LMLoss, KDLoss
 from .utils import get_sft_collate_fn, get_dtype
@@ -89,13 +89,32 @@ class SFTTrainer(BaseTrainer):
 
         return parallel_kwargs, data_loader_kwargs, sampler_kwargs
 
+    def _get_pixel_values_dtype(self, model: Optional[torch.nn.Module] = None) -> torch.dtype:
+        target_model = model if model is not None else getattr(self, 'train_model', None)
+        if target_model is not None:
+            unwrapped = target_model.module if hasattr(target_model, 'module') else target_model
+            vision_tower = getattr(unwrapped, 'vision_tower', None)
+            if isinstance(vision_tower, torch.nn.Module):
+                first_param = next(vision_tower.parameters(), None)
+                if first_param is not None:
+                    return first_param.dtype
+            first_param = next(unwrapped.parameters(), None)
+            if first_param is not None:
+                return first_param.dtype
+        return get_dtype()
+
     def _get_pixel_values(self, batch_data):
         if self.pixel_values_provider and 'image_tags' in batch_data:
-            valid_tags = [tag for tag in batch_data['image_tags'] if tag]
+            valid_tags = []
+            for tag in batch_data['image_tags']:
+                if isinstance(tag, list):
+                    valid_tags.extend(t for t in tag if t)
+                elif tag:
+                    valid_tags.append(tag)
             if len(valid_tags) > 0:
                 pixel_values = self.pixel_values_provider(valid_tags)
                 if pixel_values is not None:
-                    return pixel_values.to(TrainerTools().parallel.device, get_dtype())
+                    return pixel_values.to(TrainerTools().parallel.device, self._get_pixel_values_dtype())
 
         return None
 
@@ -107,7 +126,12 @@ class SFTTrainer(BaseTrainer):
         if isinstance(self.train_config.model_config, VLMConfig) and self.pixel_values_provider and eval_image_tag:
             raw_pixel_values = self.pixel_values_provider([eval_image_tag])
             if raw_pixel_values is not None:
-                pixel_values = raw_pixel_values.to(TrainerTools().parallel.device, get_dtype())
+                if self.generation_service is not None:
+                    gen_model = getattr(self.generation_service, 'gen_model', None)
+                    target_dtype = self._get_pixel_values_dtype(gen_model) if gen_model is not None else get_dtype()
+                else:
+                    target_dtype = self._get_pixel_values_dtype()
+                pixel_values = raw_pixel_values.to(TrainerTools().parallel.device, target_dtype)
                 return pixel_values, self.train_config.model_config.tokens_per_image
 
         return None, None

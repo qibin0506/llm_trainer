@@ -104,7 +104,7 @@ class Parallel(ABC):
     def on_epoch_end(self, epoch): ...
 
     def _cleanup_process_group(self):
-        if self._use_parallel and dist.is_initialized():
+        if dist.is_available() and dist.is_initialized():
             try:
                 dist.destroy_process_group()
             except Exception: ...

@@ -76,8 +76,12 @@ class ValueModel(nn.Module):
         self.value_head = ValueHead(base_model.config.hidden_size, 1, bias=True)
 
     def gradient_checkpointing_enable(self, checkpoint_func=None):
-        self.is_gradient_checkpointing = True
-        self.base_model.gradient_checkpointing_enable(checkpoint_func)
+        if any(p.requires_grad for p in self.base_model.parameters()):
+            self.is_gradient_checkpointing = True
+            self.base_model.gradient_checkpointing_enable(checkpoint_func)
+        else:
+            self.is_gradient_checkpointing = False
+            self.base_model.gradient_checkpointing_disable()
 
     def gradient_checkpointing_disable(self):
         self.is_gradient_checkpointing = False
@@ -104,12 +108,12 @@ class PolicyAndValueModelWrapper(nn.Module):
     def gradient_checkpointing_enable(self, checkpoint_func=None):
         self.is_gradient_checkpointing = True
         self.policy_model.gradient_checkpointing_enable(checkpoint_func)
-        self.value_model.base_model.gradient_checkpointing_enable(checkpoint_func)
+        self.value_model.gradient_checkpointing_enable(checkpoint_func)
 
     def gradient_checkpointing_disable(self):
         self.is_gradient_checkpointing = False
         self.policy_model.gradient_checkpointing_disable()
-        self.value_model.base_model.gradient_checkpointing_disable()
+        self.value_model.gradient_checkpointing_disable()
 
     def forward(self, *args, forward_type='both', **kwargs):
         if forward_type == 'policy':
@@ -519,7 +523,8 @@ class PPOTrainer(BaseTrainer):
             self.train_model,
             optimizer=self.optimizer,
             device=TrainerTools().parallel.device,
-            extra_module=self.reward_normalizer
+            extra_module=self.reward_normalizer,
+            scaler=self.scaler
         )
 
     def _convert_train_args(self) -> Tuple[dict, dict, dict]:
@@ -589,14 +594,14 @@ class PPOTrainer(BaseTrainer):
         next_action_val = torch.zeros(batch_size, dtype=torch.float32, device=device)
         next_action_adv = torch.zeros(batch_size, dtype=torch.float32, device=device)
 
+        bootstrap_val = torch.where(
+            dones.bool(),
+            torch.zeros_like(last_values),
+            last_values.to(dtype=torch.float32)
+        )
+
         for t in reversed(range(seq_len)):
             is_action = action_mask[:, t]  # [batch_size] bool
-
-            bootstrap_val = torch.where(
-                dones.bool(),
-                torch.zeros_like(last_values),
-                last_values.to(dtype=torch.float32)
-            )
             next_val = torch.where(
                 has_next_action,
                 next_action_val,
@@ -631,7 +636,7 @@ class PPOTrainer(BaseTrainer):
             completion_mask: Optional[torch.Tensor] = None,
             batch_size: Optional[int] = None,
             forward_type: str = 'both'
-    ) -> Tuple[Optional[torch.Tensor], torch.Tensor]:
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
         is_no_grad = not torch.is_grad_enabled()
         use_fused = (self.chunked_log_probs_size is not None)
 
@@ -683,10 +688,11 @@ class PPOTrainer(BaseTrainer):
             log_probs, values = _step_forward(c_input_ids, c_attention_mask, c_completion_ids, c_completion_mask)
             if log_probs is not None:
                 all_log_probs.append(log_probs)
-            all_values.append(values)
+            if values is not None:
+                all_values.append(values)
 
         total_log_probs = torch.cat(all_log_probs, dim=0) if all_log_probs else None
-        total_values = torch.cat(all_values, dim=0)
+        total_values = torch.cat(all_values, dim=0) if all_values else None
         return total_log_probs, total_values
 
     def _compute_ref_log_probs(
@@ -1523,51 +1529,13 @@ class PPOTrainer(BaseTrainer):
                     current_epoch = epoch
                     current_file_idx = file_idx
                     current_batch_idx = batch + 1
-                    sample_data = None
-                    sample_error = None
 
                     try:
                         sample_data = self._sample_rollout_completions(batch_data)
-                    except Exception as e:
-                        sample_error = e
-
-                    # 第一阶段跨卡同步：确保所有 Rank 采样生成均成功完成，防止部分卡崩溃引发后续 ZeRO-3 集合通信死锁
-                    if TrainerTools().parallel.parallel_train:
-                        has_sample_err = torch.tensor(1 if sample_error is not None else 0, device=TrainerTools().parallel.device, dtype=torch.int32)
-                        dist.all_reduce(has_sample_err, op=dist.ReduceOp.MAX)
-                        if has_sample_err.item() > 0:
-                            if sample_error is not None:
-                                self._on_exception(sample_error, epoch, batch)
-                            else:
-                                if TrainerTools().parallel.is_main_process:
-                                    Logger.std_log(f"[Warning] Rollout sampling failed on a peer rank in epoch {epoch}, batch {batch + 1}. Aborting to prevent collective deadlock.")
-                                raise RuntimeError(f"Rollout sampling failed on a peer rank in epoch {epoch}, batch {batch + 1}.")
-                    elif sample_error is not None:
-                        self._on_exception(sample_error, epoch, batch)
-
-                    rollout_data = None
-                    eval_error = None
-                    try:
                         rollout_data = self._evaluate_rollout_data(sample_data)
+                        self._normalize_rollout_rewards(rollout_data)
                     except Exception as e:
-                        eval_error = e
-
-                    # 第二阶段跨卡同步：确保所有 Rank 的 LogProbs/Reward 计算均成功完成
-                    if TrainerTools().parallel.parallel_train:
-                        has_eval_err = torch.tensor(1 if eval_error is not None else 0, device=TrainerTools().parallel.device, dtype=torch.int32)
-                        dist.all_reduce(has_eval_err, op=dist.ReduceOp.MAX)
-                        if has_eval_err.item() > 0:
-                            if eval_error is not None:
-                                self._on_exception(eval_error, epoch, batch)
-                            else:
-                                if TrainerTools().parallel.is_main_process:
-                                    Logger.std_log(f"[Warning] Rollout evaluation failed on a peer rank in epoch {epoch}, batch {batch + 1}. Aborting to prevent collective deadlock.")
-                                raise RuntimeError(f"Rollout evaluation failed on a peer rank in epoch {epoch}, batch {batch + 1}.")
-                    elif eval_error is not None:
-                        self._on_exception(eval_error, epoch, batch)
-
-                    # 跨卡同步确认所有卡评估均成功后，再统一执行奖励归一化更新与注入，彻底消除 NCCL 集合通信错位死锁
-                    self._normalize_rollout_rewards(rollout_data)
+                        self._on_exception(e, epoch, batch)
 
                     try:
                         ppo_stats = self._learning_phase(rollout_data)
@@ -1588,7 +1556,8 @@ class PPOTrainer(BaseTrainer):
                             save_checkpoint(
                                 model=self.train_model,
                                 optimizer=self.optimizer,
-                                extra_module=self.reward_normalizer
+                                extra_module=self.reward_normalizer,
+                                scaler=self.scaler
                             )
                             save_steps(
                                 epoch=epoch,
@@ -1642,7 +1611,8 @@ class PPOTrainer(BaseTrainer):
             save_checkpoint(
                 model=self.train_model,
                 optimizer=self.optimizer,
-                extra_module=self.reward_normalizer
+                extra_module=self.reward_normalizer,
+                scaler=self.scaler
             )
             save_steps(
                 epoch=epoch + 1,
@@ -1658,7 +1628,8 @@ class PPOTrainer(BaseTrainer):
             save_checkpoint(
                 model=self.train_model,
                 optimizer=self.optimizer,
-                extra_module=self.reward_normalizer
+                extra_module=self.reward_normalizer,
+                scaler=self.scaler
             )
             save_steps(
                 epoch=current_epoch,

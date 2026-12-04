@@ -2,13 +2,14 @@ from typing import Optional
 import itertools
 import functools
 import types
-from contextlib import contextmanager, nullcontext
+from contextlib import contextmanager
 
 import torch
 from torch import nn
 
 from .tools import TrainerTools
 from .parallel import DsParallel
+from .loss import ChunkedLMLoss, ChunkedLogProb
 
 
 @contextmanager
@@ -77,8 +78,8 @@ def sync_model_state_dict(
     from_model = unwrap_model(_from)
     to_model = unwrap_model(_to)
 
-    is_from_zero3 = False
-    is_to_zero3 = False
+    is_from_zero3 = any(hasattr(p, "ds_id") for p in from_model.parameters())
+    is_to_zero3 = any(hasattr(p, "ds_id") for p in to_model.parameters())
 
     if isinstance(TrainerTools().parallel, DsParallel):
         import deepspeed
@@ -177,29 +178,6 @@ def unwrap_model(model) -> nn.Module:
     except Exception: ...
 
     return model
-
-
-def maybe_gather_lm_head_ctx(*params: Optional[torch.nn.Parameter]):
-    """
-    上下文管理器：当且仅当 DeepSpeed ZeRO-3 启用且参数被分片时，自动 AllGather 分片的 lm_head 权重/偏置。
-    - 按 id(p) 去重，避免共享权重重复 gather；
-    - 已处于 AVAILABLE 状态的参数（如 tied embeddings 已被 embed_tokens 展开）不重复 gather，避免退出时误触发 re-partition。
-    """
-    try:
-        import deepspeed
-        from deepspeed.runtime.zero.partition_parameters import ZeroParamStatus
-    except ImportError:
-        return nullcontext()
-
-    to_gather = {
-        id(p): p for p in params
-        if p is not None and hasattr(p, "ds_id") and getattr(p, "ds_status", None) != ZeroParamStatus.AVAILABLE
-    }
-
-    if not to_gather:
-        return nullcontext()
-
-    return deepspeed.zero.GatheredParameters(list(to_gather.values()))
 
 
 def _get_ds_full_state_dict_on_rank0(
@@ -375,10 +353,6 @@ def _reset_zero3_state_machine(model: nn.Module) -> None:
         Logger.std_log(f"[Warning] _reset_zero3_state_machine encountered error: {e}")
 
 
-# 必须在 maybe_gather_lm_head_ctx 后面 import
-from .loss import ChunkedLMLoss, ChunkedLogProb
-
-
 def _register_fused_external_params(fused_module: nn.Module, lm_head: Optional[nn.Module]):
     """
     将 lm_head 的 weight/bias 通过 deepspeed.zero.register_external_parameter 注册为
@@ -441,6 +415,8 @@ def add_fused_loss_head(model: nn.Module, chunk_size: int):
         if not use_fused or labels is None:
             if labels is not None:
                 kwargs["labels"] = labels
+            if output_hidden_states:
+                kwargs["output_hidden_states"] = output_hidden_states
             return original_forward(*args, return_logits=return_logits, **kwargs)
 
         lm_head = getattr(self, "lm_head", None)
@@ -522,6 +498,8 @@ def add_fused_log_prob_head(model: nn.Module, chunk_size: int, vocab_chunk_size:
                 kwargs["completion_ids"] = completion_ids
             if completion_mask is not None:
                 kwargs["completion_mask"] = completion_mask
+            if output_hidden_states:
+                kwargs["output_hidden_states"] = output_hidden_states
             return original_forward(*args, return_logits=return_logits, **kwargs)
 
         lm_head = getattr(self, "lm_head", None)
@@ -531,6 +509,11 @@ def add_fused_log_prob_head(model: nn.Module, chunk_size: int, vocab_chunk_size:
         hidden_states = outputs["hidden_states"]
 
         comp_len = completion_ids.size(1) if completion_ids is not None else None
+        if comp_len is not None and comp_len >= hidden_states.size(1):
+            raise ValueError(
+                f"completion_ids length ({comp_len}) must be less than sequence length ({hidden_states.size(1)})"
+            )
+
         if labels is None and completion_ids is not None:
             inp_ids = kwargs.get("input_ids", None)
             if inp_ids is None and len(args) > 0 and isinstance(args[0], torch.Tensor):

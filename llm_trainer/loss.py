@@ -5,7 +5,6 @@ import torch
 from torch import nn
 import torch.nn.functional as F
 import torch.distributed as dist
-from .utils import log_softmax
 
 
 def _get_compute_dtype(hidden: torch.Tensor) -> torch.dtype:
@@ -27,16 +26,25 @@ def _get_global_valid_token_denom(local_n_valid: torch.Tensor) -> torch.Tensor:
     return denom.clamp(min=1.0)
 
 
+_ADDMM_OUT_DTYPE_SUPPORTED: Optional[bool] = None
 def _addmm_fp32(acc: torch.Tensor, a: torch.Tensor, b: torch.Tensor) -> None:
     """
     fp32 累加 `acc += a @ b`，防止分块半精度累加导致 entropy drift。
     当 a, b 同为 bf16/fp16 时直接调用 Tensor Core FP32 累加。
     """
-    if acc.device.type == "cuda" and a.dtype in (torch.float16, torch.bfloat16) and a.dtype == b.dtype:
+    global _ADDMM_OUT_DTYPE_SUPPORTED
+    if (
+        _ADDMM_OUT_DTYPE_SUPPORTED is not False
+        and acc.device.type == "cuda"
+        and a.dtype in (torch.float16, torch.bfloat16)
+        and a.dtype == b.dtype
+    ):
         try:
             torch.addmm(acc, a, b, out_dtype=torch.float32, out=acc)
+            _ADDMM_OUT_DTYPE_SUPPORTED = True
             return
-        except: ...
+        except (TypeError, RuntimeError):
+            _ADDMM_OUT_DTYPE_SUPPORTED = False
     acc.addmm_(a.float(), b.float())
 
 
@@ -218,7 +226,7 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
                 if needs_b_grad:
                     grad_bias.add_(d_logits.sum(dim=0))
 
-                d_logits_c = d_logits.to(compute_dtype)
+                d_logits_c = d_logits if compute_dtype == torch.float16 else d_logits.to(compute_dtype)
                 if needs_h_grad:
                     _addmm_fp32(grad_hidden_flat[start:end], d_logits_c, w_compute)
                 if needs_w_grad:
@@ -299,10 +307,11 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         logits_c = logits_c * inv_t
 
                     lse_c = torch.logsumexp(logits_c, dim=-1)
-                    safe_lse_c = torch.where(torch.isinf(lse_c), torch.zeros_like(lse_c), lse_c)
+                    finite_lse = torch.isfinite(lse_c)
+                    safe_lse_c = torch.where(finite_lse, lse_c, torch.zeros_like(lse_c))
                     target_logits = logits_c.gather(-1, safe_tgt_c.unsqueeze(-1)).squeeze(-1)
                     chunk_log_probs = target_logits - safe_lse_c
-                    log_probs_flat[start:end] = torch.where(valid_c, chunk_log_probs, torch.zeros_like(chunk_log_probs))
+                    log_probs_flat[start:end] = torch.where(valid_c & finite_lse, chunk_log_probs, torch.zeros_like(chunk_log_probs))
                     lse_flat[start:end] = lse_c
                 else:
                     m = torch.full((h_c.size(0),), float("-inf"), dtype=torch.float32, device=hidden.device)
@@ -325,15 +334,27 @@ class ChunkedLogProbFunction(torch.autograd.Function):
 
                         chunk_max = logits_v.max(dim=-1).values
                         new_m = torch.maximum(m, chunk_max)
-                        safe_new_m = torch.where(torch.isinf(new_m), torch.zeros_like(new_m), new_m)
-                        rescale = torch.where(m == new_m, torch.ones_like(m), torch.exp(m - safe_new_m))
+                        finite_new_m = torch.isfinite(new_m)
+                        safe_new_m = torch.where(finite_new_m, new_m, torch.zeros_like(new_m))
+                        both_finite = torch.isfinite(m) & finite_new_m
+                        safe_diff = torch.where(both_finite, m - safe_new_m, torch.zeros_like(m))
+                        rescale = torch.where(
+                            both_finite,
+                            torch.where(m == new_m, torch.ones_like(m), torch.exp(safe_diff)),
+                            torch.zeros_like(m),
+                        )
                         s = s * rescale + torch.exp(logits_v - safe_new_m.unsqueeze(-1)).sum(dim=-1)
                         m = new_m
 
                     lse_c = m + torch.log(s)
-                    safe_lse_c = torch.where(torch.isinf(lse_c), torch.zeros_like(lse_c), lse_c)
+                    finite_lse = torch.isfinite(lse_c)
+                    safe_lse_c = torch.where(finite_lse, lse_c, torch.zeros_like(lse_c))
                     chunk_log_probs = target_logits - safe_lse_c
-                    log_probs_flat[start:end] = torch.where(valid_c, chunk_log_probs, torch.zeros_like(chunk_log_probs))
+                    log_probs_flat[start:end] = torch.where(
+                        valid_c & finite_lse,
+                        chunk_log_probs,
+                        torch.zeros_like(chunk_log_probs),
+                    )
                     lse_flat[start:end] = lse_c
 
         ctx.save_for_backward(hidden_flat, weight, bias, targets_flat, lse_flat)
@@ -380,8 +401,12 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                 lse_c = lse_flat[start:end]
 
                 valid_c = (tgt_c != ignore_index) & (tgt_c >= 0) & (tgt_c < vocab_size)
+                finite_lse = torch.isfinite(lse_c)
+                eff_valid_c = valid_c & finite_lse
+                eff_valid_col = eff_valid_c.unsqueeze(-1)
+                safe_lse_c = torch.where(finite_lse, lse_c, torch.zeros_like(lse_c))
                 safe_tgt_c = tgt_c.clamp(min=0, max=vocab_size - 1)
-                scale_c = torch.where(valid_c, g_c * inv_t, torch.zeros_like(g_c)).unsqueeze(-1)
+                scale_c = torch.where(eff_valid_c, g_c * inv_t, torch.zeros_like(g_c)).unsqueeze(-1)
 
                 if v_chunk_size == vocab_size:
                     logits_c = (h_c @ w_compute_full.t()).float()
@@ -390,26 +415,25 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     if temperature != 1.0:
                         logits_c = logits_c * inv_t
 
-                    safe_lse_c = torch.where(torch.isinf(lse_c), torch.zeros_like(lse_c), lse_c)
                     d_logits = torch.exp(logits_c - safe_lse_c.unsqueeze(-1)).neg_()
                     d_logits.scatter_add_(
                         dim=1,
                         index=safe_tgt_c.unsqueeze(1),
                         src=torch.ones((safe_tgt_c.shape[0], 1), dtype=d_logits.dtype, device=d_logits.device),
                     )
+                    d_logits = torch.where(eff_valid_col, d_logits, torch.zeros_like(d_logits))
                     d_logits.mul_(scale_c)
 
                     if needs_b_grad:
                         grad_bias.add_(d_logits.sum(dim=0))
 
-                    d_logits_c = d_logits.to(compute_dtype)
+                    d_logits_c = d_logits if compute_dtype == torch.float16 else d_logits.to(compute_dtype)
                     if needs_h_grad:
                         _addmm_fp32(grad_hidden_flat[start:end], d_logits_c, w_compute_full)
                     if needs_w_grad:
                         _addmm_fp32(grad_weight, d_logits_c.t(), h_c)
                 else:
                     grad_h_accum = grad_hidden_flat[start:end] if needs_h_grad else None
-                    safe_lse_c = torch.where(torch.isinf(lse_c), torch.zeros_like(lse_c), lse_c)
 
                     for v_start in range(0, vocab_size, v_chunk_size):
                         v_end = min(v_start + v_chunk_size, vocab_size)
@@ -421,19 +445,20 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                             logits_v = logits_v * inv_t
 
                         d_logits_v = torch.exp(logits_v - safe_lse_c.unsqueeze(-1)).neg_()
-                        in_chunk = (safe_tgt_c >= v_start) & (safe_tgt_c < v_end) & valid_c
+                        in_chunk = (safe_tgt_c >= v_start) & (safe_tgt_c < v_end) & eff_valid_c
                         local_tgt = (safe_tgt_c - v_start).clamp(min=0, max=(v_end - v_start - 1)).unsqueeze(1)
                         d_logits_v.scatter_add_(
                             dim=1,
                             index=local_tgt,
                             src=in_chunk.unsqueeze(1).to(d_logits_v.dtype),
                         )
+                        d_logits_v = torch.where(eff_valid_col, d_logits_v, torch.zeros_like(d_logits_v))
                         d_logits_v.mul_(scale_c)
 
                         if needs_b_grad:
                             grad_bias[v_start:v_end].add_(d_logits_v.sum(dim=0))
 
-                        d_logits_v_c = d_logits_v.to(compute_dtype)
+                        d_logits_v_c = d_logits_v if compute_dtype == torch.float16 else d_logits_v.to(compute_dtype)
                         if needs_h_grad:
                             _addmm_fp32(grad_h_accum, d_logits_v_c, w_v)
                         if needs_w_grad:
@@ -484,33 +509,6 @@ class ChunkedLogProb(nn.Module):
         # 即使当前 rank 的 mask 全为 False (valid_log_probs 形状为 [0])，也必须保持 full_log_probs 连接到
         # ChunkedLogProbFunctionBackward，确保 backward 时所有 rank 同步触发 ZeRO-3 钩子，杜绝 NCCL 死锁
         return valid_log_probs.new_zeros(targets.shape).masked_scatter(mask, valid_log_probs)
-
-
-def chunked_log_probs(
-        hidden_states: torch.Tensor,
-        lm_head_weight: torch.Tensor,
-        targets: torch.Tensor,
-        lm_head_bias: Optional[torch.Tensor] = None,
-        chunk_size: int = 256,
-        ignore_index: int = -100,
-        temperature: float = 1.0,
-        vocab_chunk_size: Optional[int] = None,
-) -> torch.Tensor:
-    vocab_size = lm_head_weight.ds_shape[0] if hasattr(lm_head_weight, "ds_shape") else lm_head_weight.size(0)
-    mask = (targets != ignore_index) & (targets >= 0) & (targets < vocab_size)
-
-    valid_log_probs = ChunkedLogProbFunction.apply(
-        hidden_states[mask],
-        lm_head_weight,
-        lm_head_bias,
-        targets[mask],
-        chunk_size,
-        ignore_index,
-        temperature,
-        vocab_chunk_size,
-    )
-
-    return valid_log_probs.new_zeros(targets.shape).masked_scatter(mask, valid_log_probs)
 
 
 class ChunkedLMLoss(nn.Module):
@@ -569,7 +567,7 @@ class ChunkedLMLoss(nn.Module):
         )
 
         # 始终保持 total_loss 与主干 hidden 的 Autograd 梯度图连通，防止全 -100 微批次下梯度断连
-        total_loss = total_loss + (hidden.sum() * 0.0).to(total_loss.dtype)
+        total_loss = total_loss + hidden.reshape(-1)[:0].sum().to(total_loss.dtype)
         return total_loss, ce_loss
 
 
@@ -607,7 +605,7 @@ class LMLoss(nn.Module):
             ignore_index=self.ignore_index,
             reduction="sum",
         )
-        return ce_loss_sum / denom + (logits.sum() * 0.0).to(ce_loss_sum.dtype)
+        return ce_loss_sum / denom + logits.reshape(-1)[:0].sum().to(ce_loss_sum.dtype)
 
 
 class ChunkedKDLossFunction(torch.autograd.Function):
@@ -792,7 +790,7 @@ class KDLoss(nn.Module):
             loss_denom,
             shift_labels,
         )
-        return distil_loss + (logits.sum() * 0.0).to(torch.float32)
+        return distil_loss + logits.reshape(-1)[:0].sum().to(torch.float32)
 
 
 def log1mexp(x: torch.Tensor) -> torch.Tensor:
@@ -803,7 +801,11 @@ def log1mexp(x: torch.Tensor) -> torch.Tensor:
     - For x >= -ln 2, exp(x) >= 0.5; use log(-expm1(x)) to preserve precision as expm1(x) avoids subtraction cancellation.
     """
     t = -0.6931471805599453
-    return torch.where(x < t, torch.log1p(-torch.exp(x)), torch.log(-torch.expm1(x)))
+    t_tensor = x.new_tensor(t)
+    cond = x < t_tensor
+    x_left = torch.where(cond, x, t_tensor)
+    x_right = torch.where(cond, t_tensor, x)
+    return torch.where(cond, torch.log1p(-torch.exp(x_left)), torch.log(-torch.expm1(x_right)))
 
 
 class DPOLoss(nn.Module):
@@ -831,7 +833,7 @@ class DPOLoss(nn.Module):
         if chosen_lengths is not None and reject_lengths is not None:
             valid_pair = (chosen_lengths > 0) & (reject_lengths > 0)
             valid_losses = torch.where(valid_pair, losses, torch.zeros_like(losses))
-            return valid_losses.sum() / valid_pair.float().sum().clamp(min=1.0) + 0.0 * losses.sum()
+            return valid_losses.sum() / valid_pair.float().sum().clamp(min=1.0)
         return losses.mean()
 
     def forward(
@@ -996,15 +998,16 @@ class PPOLoss(nn.Module):
         # 计算新旧策略的概率比 r_t = exp(log_prob_new - log_prob_old)
         # 先按有效掩码清零非动作位置并做安全截断，杜绝 exp 溢出及 inf * 0.0 = NaN
         valid_bool = mask.bool()
+        safe_advantages = torch.where(valid_bool, advantages, torch.zeros_like(advantages))
         log_ratio = torch.where(valid_bool, log_probs - old_log_probs, torch.zeros_like(log_probs))
         log_ratio = torch.clamp(log_ratio, min=-20.0, max=20.0)
         ratio = torch.exp(log_ratio)
 
         # PPO裁剪替代目标（Clipped Surrogate Objective）
         # surr1 形状: [batch_size, seq_len]
-        surr1 = ratio * advantages
+        surr1 = ratio * safe_advantages
         # surr2 形状: [batch_size, seq_len]
-        surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * advantages
+        surr2 = torch.clamp(ratio, 1.0 - self.clip_eps, 1.0 + self.clip_eps) * safe_advantages
 
         # 取两者中较小的一个，并加负号（因为我们要最大化这个目标，所以最小化它的负值）
         # 我们只关心生成部分（由mask标记）的损失
@@ -1020,8 +1023,8 @@ class PPOLoss(nn.Module):
             approx_kl = torch.sum(approx_kl_per_token) / mask.sum().clamp(min=1.0)
 
             # 计算裁剪比例：只有 A>0 且 r>1+eps，或者 A<0 且 r<1-eps 时才真正触发有效截断
-            clipped = ((advantages > 0) & ratio.gt(1.0 + self.clip_eps)) | \
-                      ((advantages < 0) & ratio.lt(1.0 - self.clip_eps))
+            clipped = ((safe_advantages > 0) & ratio.gt(1.0 + self.clip_eps)) | \
+                      ((safe_advantages < 0) & ratio.lt(1.0 - self.clip_eps))
             clip_frac = torch.sum(clipped.float() * mask) / mask.sum().clamp(min=1.0)
 
             safe_log_probs = torch.where(valid_bool, log_probs, torch.zeros_like(log_probs))
@@ -1142,6 +1145,7 @@ class GRPOLoss(nn.Module):
             advantages = advantages.unsqueeze(-1)
 
         valid_bool = completion_mask.bool()
+        safe_advantages = torch.where(valid_bool, advantages, torch.zeros_like(log_probs))
         safe_log_probs = torch.where(valid_bool, log_probs, torch.zeros_like(log_probs))
         log_ratio = torch.where(valid_bool, log_probs - old_log_probs, torch.zeros_like(log_probs))
         log_ratio = torch.clamp(log_ratio, min=-20.0, max=20.0)
@@ -1175,20 +1179,20 @@ class GRPOLoss(nn.Module):
 
         if self.loss_type == "cispo":
             clamped_ratios = torch.clamp(coef_1, max=self.clip_eps_high).detach()
-            per_token_loss = -clamped_ratios * advantages * safe_log_probs
+            per_token_loss = -clamped_ratios * safe_advantages * safe_log_probs
 
         elif self.loss_type == "sapo":
             temperatures = torch.where(
-                advantages > 0,
-                torch.tensor(self.sapo_temperature_pos, device=advantages.device),
-                torch.tensor(self.sapo_temperature_neg, device=advantages.device)
+                safe_advantages > 0,
+                torch.tensor(self.sapo_temperature_pos, device=safe_advantages.device),
+                torch.tensor(self.sapo_temperature_neg, device=safe_advantages.device)
             )
             soft_coef_1 = torch.sigmoid(temperatures * (coef_1 - 1)) * 4 / temperatures
-            per_token_loss = -soft_coef_1 * advantages
+            per_token_loss = -soft_coef_1 * safe_advantages
 
         elif self.loss_type == "vespo":
             phi_seq = self.get_gamma_weights(
-                advantages=advantages,
+                advantages=safe_advantages,
                 log_ratio_per_token=log_ratio,
                 mask=completion_mask,
                 k_pos=self.vespo_k_pos,
@@ -1196,7 +1200,7 @@ class GRPOLoss(nn.Module):
                 k_neg=self.vespo_k_neg,
                 lambda_neg=self.vespo_lambda_neg
             )
-            per_token_loss = -phi_seq * advantages * safe_log_probs
+            per_token_loss = -phi_seq * safe_advantages * safe_log_probs
 
         elif self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
             coef_2 = torch.clamp(raw_coef, 1 - self.clip_eps_low, 1 + self.clip_eps_high)
@@ -1205,8 +1209,8 @@ class GRPOLoss(nn.Module):
             else:
                 coef_1 = raw_coef
 
-            per_token_loss1 = coef_1 * advantages
-            per_token_loss2 = coef_2 * advantages
+            per_token_loss1 = coef_1 * safe_advantages
+            per_token_loss2 = coef_2 * safe_advantages
             per_token_loss = -torch.min(per_token_loss1, per_token_loss2)
         else:
             raise ValueError(f"Unknown loss type: {self.loss_type}")
@@ -1235,17 +1239,17 @@ class GRPOLoss(nn.Module):
         with torch.no_grad():
             if self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
                 is_clipped = (
-                    ((advantages > 0) & (raw_coef > 1 + self.clip_eps_high)) |
-                    ((advantages < 0) & (raw_coef < 1 - self.clip_eps_low))
+                    ((safe_advantages > 0) & (raw_coef > 1 + self.clip_eps_high)) |
+                    ((safe_advantages < 0) & (raw_coef < 1 - self.clip_eps_low))
                 )
                 if self.delta is not None:
-                    is_clipped = is_clipped | ((advantages != 0) & (raw_coef > self.delta))
+                    is_clipped = is_clipped | ((safe_advantages != 0) & (raw_coef > self.delta))
             elif self.loss_type == "cispo":
-                is_clipped = (raw_coef > self.clip_eps_high) & (advantages > 0)
+                is_clipped = (raw_coef > self.clip_eps_high) & (safe_advantages != 0)
             else:
                 is_clipped = (
-                    ((advantages > 0) & (raw_coef > 1 + self.clip_eps_high)) |
-                    ((advantages < 0) & (raw_coef < 1 - self.clip_eps_low))
+                    ((safe_advantages > 0) & (raw_coef > 1 + self.clip_eps_high)) |
+                    ((safe_advantages < 0) & (raw_coef < 1 - self.clip_eps_low))
                 )
             clip_frac = (is_clipped.float() * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
 

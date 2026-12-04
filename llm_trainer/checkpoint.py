@@ -1,6 +1,8 @@
 import os
-from typing import Optional, Union
+import random
+from typing import Any, Optional, Union
 
+import numpy as np
 import torch
 from torch import nn
 from torch.optim import Optimizer
@@ -14,9 +16,19 @@ _DEFAULT_MODEL_NAME = "model.pt"
 _DEFAULT_STEPS_NAME = 'steps.pt'
 
 
+def _atomic_torch_save(obj: Any, path: str):
+    tmp_path = f"{path}.tmp"
+    torch.save(obj, tmp_path)
+    os.replace(tmp_path, path)
+
+
 def get_rng_state_dict() -> dict:
+    np_state = np.random.get_state()
     state = {
         'torch_rng_state': torch.get_rng_state(),
+        'python_rng_state': random.getstate(),
+        # 将 ndarray 转为纯 Python list，确保 PyTorch 2.6+ weights_only=True 可安全加载
+        'numpy_rng_state': (np_state[0], np_state[1].tolist(), np_state[2], np_state[3], np_state[4]),
     }
     device_type = TrainerTools().parallel.device_type
     try:
@@ -38,6 +50,19 @@ def restore_rng_state_dict(state: Optional[dict]):
     if 'torch_rng_state' in state and state['torch_rng_state'] is not None:
         torch.set_rng_state(state['torch_rng_state'].cpu().to(torch.uint8))
 
+    if 'python_rng_state' in state and state['python_rng_state'] is not None:
+        random.setstate(state['python_rng_state'])
+
+    if 'numpy_rng_state' in state and state['numpy_rng_state'] is not None:
+        np_state = state['numpy_rng_state']
+        np.random.set_state((
+            np_state[0],
+            np.array(np_state[1], dtype=np.uint32),
+            np_state[2],
+            np_state[3],
+            np_state[4],
+        ))
+
     if 'device_rng_state' in state and state['device_rng_state'] is not None:
         dev_state = state['device_rng_state'].cpu().to(torch.uint8)
         device_type = TrainerTools().parallel.device_type
@@ -57,7 +82,8 @@ def save_checkpoint(
         model: nn.Module,
         optimizer: Optional[Optimizer] = None,
         extra_module: Optional[nn.Module] = None,
-        checkpoint_path: Optional[str] = None
+        checkpoint_path: Optional[str] = None,
+        scaler: Optional[Any] = None
 ):
     if os.environ.get("SAVE_CHECKPOINT", "1") == "0":
         return
@@ -84,7 +110,10 @@ def save_checkpoint(
             if extra_module:
                 ckpt.update({'extra_module_state_dict': extra_module.state_dict()})
 
-            torch.save(ckpt, model_path)
+            if scaler is not None:
+                ckpt.update({'scaler_state_dict': scaler.state_dict()})
+
+            _atomic_torch_save(ckpt, model_path)
 
 
 def load_checkpoint(
@@ -93,7 +122,8 @@ def load_checkpoint(
         device: Optional[Union[torch.device, str]] = None,
         load_module_only: bool = False,
         extra_module: Optional[nn.Module] = None,
-        checkpoint_path: Optional[str] = None
+        checkpoint_path: Optional[str] = None,
+        scaler: Optional[Any] = None
 ):
     if isinstance(TrainerTools().parallel, DsParallel):
         from .ds_checkpoint import _load_ds_checkpoint
@@ -117,6 +147,9 @@ def load_checkpoint(
 
                 if extra_module and 'extra_module_state_dict' in state_dict:
                     extra_module.load_state_dict(state_dict['extra_module_state_dict'])
+
+                if scaler is not None and 'scaler_state_dict' in state_dict:
+                    scaler.load_state_dict(state_dict['scaler_state_dict'])
 
                 if 'rng_state' in state_dict:
                     restore_rng_state_dict(state_dict['rng_state'])
@@ -160,7 +193,7 @@ def save_steps(
         if lr_scheduler:
             ckpt.update(lr_scheduler.get_ckpt_dict())
 
-        torch.save(ckpt, steps_checkpoint_path)
+        _atomic_torch_save(ckpt, steps_checkpoint_path)
 
 
 def load_steps(checkpoint_path: Optional[str] = None) -> Optional[dict]:
@@ -171,10 +204,7 @@ def load_steps(checkpoint_path: Optional[str] = None) -> Optional[dict]:
         steps_checkpoint_path = os.path.join(ckpt_dir, _DEFAULT_STEPS_NAME)
 
         if os.path.exists(steps_checkpoint_path):
-            try:
-                steps_dict = torch.load(steps_checkpoint_path, weights_only=True)
-            except:
-                steps_dict = None
+            steps_dict = torch.load(steps_checkpoint_path, weights_only=True)
 
     if TrainerTools().parallel.world_size > 1:
         object_list = [steps_dict]

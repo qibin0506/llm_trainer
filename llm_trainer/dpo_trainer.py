@@ -294,21 +294,22 @@ class DPOTrainer(BaseTrainer):
                             local_chosen_logps_sum = policy_chosen_logps.sum()
 
                             # 记录未受分布式 world_size 缩放干扰的真实单卡 Token 平均交叉熵，用于指标监控与困惑度 (PPL) 计算
-                            ce_loss = (
-                                -(local_chosen_logps_sum / local_chosen_tokens.clamp(min=1.0)).detach()
-                                if local_chosen_tokens > 0
-                                else torch.tensor(0.0, device=policy_chosen_logps.device)
+                            ce_loss = torch.where(
+                                local_chosen_tokens > 0,
+                                -(local_chosen_logps_sum / local_chosen_tokens.clamp(min=1.0)).detach(),
+                                torch.zeros_like(local_chosen_tokens),
                             )
 
-                            if TrainerTools().parallel.parallel_train and torch.distributed.is_initialized():
-                                global_chosen_tokens = local_chosen_tokens.clone()
-                                dist.all_reduce(global_chosen_tokens, op=torch.distributed.ReduceOp.SUM)
-                                world_size = TrainerTools().parallel.world_size
-                                # 梯度回传使用带 world_size 缩放的 NLL，抵消 DDP / DeepSpeed 反向传播时对多卡梯度的 1/world_size 平均，
-                                # 确保各 Rank 反向传播的累计梯度等价于全局 Token 归一化
-                                nll_loss = -(local_chosen_logps_sum * world_size / global_chosen_tokens.clamp(min=1.0))
-                            else:
-                                nll_loss = -(local_chosen_logps_sum / local_chosen_tokens.clamp(min=1.0))
+                            if nll_loss_coef is not None and nll_loss_coef != 0.0:
+                                if TrainerTools().parallel.parallel_train and torch.distributed.is_initialized():
+                                    global_chosen_tokens = local_chosen_tokens.clone()
+                                    dist.all_reduce(global_chosen_tokens, op=torch.distributed.ReduceOp.SUM)
+                                    world_size = TrainerTools().parallel.world_size
+                                    # 梯度回传使用带 world_size 缩放的 NLL，抵消 DDP / DeepSpeed 反向传播时对多卡梯度的 1/world_size 平均，
+                                    # 确保各 Rank 反向传播的累计梯度等价于全局 Token 归一化
+                                    nll_loss = -(local_chosen_logps_sum * world_size / global_chosen_tokens.clamp(min=1.0))
+                                else:
+                                    nll_loss = -(local_chosen_logps_sum / local_chosen_tokens.clamp(min=1.0))
 
                             # calc loss
                             loss = self.criterion(
@@ -343,6 +344,10 @@ class DPOTrainer(BaseTrainer):
                                 elif self.dpo_config.loss_type == 'simpo':
                                     chosen_rewards = beta * policy_chosen_means
                                     rejected_rewards = beta * policy_rejected_means
+                                elif self.dpo_config.loss_type == 'ipo' or getattr(self.criterion, 'ipo', False):
+                                    # IPO 按有效长度归一化，与 DPOLoss.ipo 口径保持一致
+                                    chosen_rewards = beta * ((policy_chosen_logps.detach() - ref_chosen_logps) / chosen_mask_sums.float().clamp(min=1.0))
+                                    rejected_rewards = beta * ((policy_rejected_logps.detach() - ref_rejected_logps) / rejected_mask_sums.float().clamp(min=1.0))
                                 else:
                                     # DPO Margin = Beta * (Policy_logps - Ref_logps)
                                     chosen_rewards = beta * (policy_chosen_logps.detach() - ref_chosen_logps)
@@ -353,7 +358,7 @@ class DPOTrainer(BaseTrainer):
 
                         total_loss_unscaled = loss + aux_loss + nll_loss
 
-                        window_start = (batch // self.gradient_accumulation_steps) * self.gradient_accumulation_steps
+                        window_start = batch - batches_accumulated
                         actual_accum_steps = min(self.gradient_accumulation_steps, batch_count_per_file - window_start)
 
                         # 每个文件的最后一个 batch 作为累积边界强制提交梯度，确保每个文件起点 batches_accumulated 恒为 0，
@@ -441,7 +446,7 @@ class DPOTrainer(BaseTrainer):
                             batches_accumulated = 0
 
                             if 0 < self.train_config.save_interval <= global_steps_since_last_save:
-                                save_checkpoint(model=self.train_model, optimizer=self.optimizer)
+                                save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
                                 save_steps(
                                     epoch=epoch,
                                     file_idx=file_idx,
@@ -504,7 +509,7 @@ class DPOTrainer(BaseTrainer):
             self.resume_file_idx = 0
             self.resume_batch_idx = 0
 
-            save_checkpoint(model=self.train_model, optimizer=self.optimizer)
+            save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
             save_steps(
                 epoch=epoch + 1,
                 file_idx=0,

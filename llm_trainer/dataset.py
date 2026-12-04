@@ -143,7 +143,10 @@ class SFTDataset(Dataset):
             self.plain_text = True
             with open(file_path, 'r') as f:
                 for line in f:
-                    self.input_ids.append(json.loads(line.strip()))
+                    line_str = line.strip()
+                    if not line_str:
+                        continue
+                    self.input_ids.append(json.loads(line_str))
         elif file_type == 'pkl':
             with open(file_path, 'rb') as f:
                 self.input_ids = pickle.load(f)
@@ -154,8 +157,11 @@ class SFTDataset(Dataset):
             with open(image_tags_file_path, 'r') as f:
                 csv_reader = csv.reader(f)
                 for line in csv_reader:
-                    if line:
-                        self.image_tags.append(line[0])
+                    tags = [cell.strip() for cell in line if cell.strip()]
+                    self.image_tags.append(tags if tags else None)
+            assert len(self.image_tags) == len(self.input_ids), (
+                f"image_tags count ({len(self.image_tags)}) != input_ids count ({len(self.input_ids)})"
+            )
 
     def __len__(self):
         return len(self.input_ids)
@@ -185,18 +191,21 @@ class SFTDataset(Dataset):
                 actual_img_tokens = (inputs == image_tok).sum().item()
                 if actual_img_tokens == 0:
                     image_tag = None
-                elif actual_img_tokens % self.tokens_per_image != 0:
+                else:
                     valid_len = actual_img_tokens - (actual_img_tokens % self.tokens_per_image)
                     if valid_len == 0:
                         inputs = inputs[inputs != image_tok]
                         image_tag = None
                     else:
-                        # 移除末尾残缺的超出部分 <image> token
-                        img_indices = (inputs == image_tok).nonzero(as_tuple=True)[0]
-                        to_remove_indices = img_indices[valid_len:]
-                        keep_mask = torch.ones_like(inputs, dtype=torch.bool)
-                        keep_mask[to_remove_indices] = False
-                        inputs = inputs[keep_mask]
+                        if actual_img_tokens != valid_len:
+                            # 移除末尾残缺的超出部分 <image> token
+                            img_indices = (inputs == image_tok).nonzero(as_tuple=True)[0]
+                            to_remove_indices = img_indices[valid_len:]
+                            keep_mask = torch.ones_like(inputs, dtype=torch.bool)
+                            keep_mask[to_remove_indices] = False
+                            inputs = inputs[keep_mask]
+                        num_valid_images = valid_len // self.tokens_per_image
+                        image_tag = image_tag[:num_valid_images]
 
         return {
             'inputs': inputs,
@@ -250,7 +259,10 @@ class DPODataset(Dataset):
             self.plain_text = True
             with open(file_path, 'r') as f:
                 for line in f:
-                    self.data.append(json.loads(line.strip()))
+                    line_str = line.strip()
+                    if not line_str:
+                        continue
+                    self.data.append(json.loads(line_str))
         elif file_type == 'pkl':
             with open(file_path, 'rb') as f:
                 self.data = pickle.load(f)
@@ -381,10 +393,12 @@ class RLDataset(Dataset):
                 self.data = np.load(file_path, allow_pickle=True)
         elif file_type == 'jsonl':
             self.plain_text = True
-
             with open(file_path, 'r') as f:
                 for line in f:
-                    self.data.append(json.loads(line.strip()))
+                    line_str = line.strip()
+                    if not line_str:
+                        continue
+                    self.data.append(json.loads(line_str))
         elif file_type == 'pkl':
             with open(file_path, 'rb') as f:
                 self.data = pickle.load(f)

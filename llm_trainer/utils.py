@@ -231,25 +231,17 @@ def generate_position_ids(input_ids: torch.Tensor):
     """
     # 获取输入张量的形状
     batch_size, seq_length = input_ids.shape
+    if seq_length == 0:
+        return torch.empty_like(input_ids, dtype=torch.long)
 
-    # 创建一个与输入形状相同，全为0的张量来存储position_ids
-    # 第一个token的位置永远是0，所以这个初始化是正确的
-    position_ids = torch.zeros_like(input_ids, dtype=torch.long)
+    indices = torch.arange(seq_length, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
+    reset_mask = torch.zeros_like(input_ids, dtype=torch.bool)
+    reset_mask[:, 0] = True
+    if seq_length > 1:
+        reset_mask[:, 1:] = (input_ids[:, :-1] == TrainerTools().tokenizer.end)
 
-    # 从第二个时间步 (t=1) 开始遍历整个序列
-    for t in range(1, seq_length):
-        # 检查前一个时间步 (t-1) 的token是否为 EOT token
-        # 这会为批次中的每个序列生成一个布尔值
-        is_reset_token = (input_ids[:, t - 1] == TrainerTools().tokenizer.end)
-
-        # 获取前一个时间步的位置ID
-        prev_position_ids = position_ids[:, t - 1]
-
-        # 如果前一个token是EOT，当前位置重置为0；否则，在前一个位置上加1
-        # torch.where 会根据 is_reset_token 的布尔值进行选择
-        position_ids[:, t] = torch.where(is_reset_token, 0, prev_position_ids + 1)
-
-    return position_ids
+    last_reset_idx = torch.cummax(torch.where(reset_mask, indices, 0), dim=1).values
+    return indices - last_reset_idx
 
 
 def calc_position_ids(attention_mask: torch.Tensor) -> torch.Tensor:
@@ -637,8 +629,11 @@ def disable_dropout_in_model(model: torch.nn.Module) -> None:
     if hasattr(model, "config"):
         if hasattr(model.config, "attention_dropout"):
             model.config.attention_dropout = 0.0
-        if getattr(model.config, "moe_config", None) is not None and hasattr(model.config.moe_config, "router_jitter_noise"):
-            model.config.moe_config.router_jitter_noise = 0.0
+        if getattr(model.config, "moe_config", None) is not None:
+            if hasattr(model.config.moe_config, "router_jitter_noise"):
+                model.config.moe_config.router_jitter_noise = 0.0
+            if hasattr(model.config.moe_config, "drop_tokens"):
+                model.config.moe_config.drop_tokens = False
 
     for module in model.modules():
         if isinstance(module, torch.nn.Dropout):
@@ -660,8 +655,10 @@ def _masked_mean_and_var(
     mask_sum = mask_fp32.sum()
 
     is_distributed = (
-        distributed
-        and TrainerTools().parallel.world_size > 1
+            distributed
+            and TrainerTools().parallel.world_size > 1
+            and dist.is_available()
+            and dist.is_initialized()
     )
 
     target_device = None
@@ -919,7 +916,7 @@ def _build_deepspeed_kwargs(
         ...
     elif ds_config.bf16_config and ds_config.bf16_config.enabled and is_bf16_supported():
         enable_bf16 = True
-    elif ds_config.fp16_config and is_fp16_supported():
+    elif ds_config.fp16_config and ds_config.fp16_config.enabled and is_fp16_supported():
         enable_fp16 = True
 
     if enable_bf16:
@@ -1010,13 +1007,23 @@ class RunningMeanStd(nn.Module):
 
         batch_count = torch.tensor(count, device=device, dtype=torch.float64)
 
-        if TrainerTools().parallel.parallel_train:
+        if TrainerTools().parallel.parallel_train and dist.is_available() and dist.is_initialized():
             stats = torch.stack([batch_count, batch_sum, batch_sum_sq])
-            dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+            if stats.device.type == 'cpu' and dist.get_backend() == 'nccl' and torch.cuda.is_available():
+                stats_dev = stats.to(TrainerTools().parallel.device)
+                dist.all_reduce(stats_dev, op=dist.ReduceOp.SUM)
+                stats = stats_dev.to(stats.device)
+            else:
+                dist.all_reduce(stats, op=dist.ReduceOp.SUM)
             batch_count, batch_sum, batch_sum_sq = stats[0], stats[1], stats[2]
 
         if batch_count.item() == 0:
             return
+
+        buf_device = self.mean.device
+        batch_count = batch_count.to(device=buf_device, dtype=self.count.dtype)
+        batch_sum = batch_sum.to(device=buf_device, dtype=self.mean.dtype)
+        batch_sum_sq = batch_sum_sq.to(device=buf_device, dtype=self.var.dtype)
 
         batch_mean = batch_sum / batch_count
         batch_mean_sq = batch_sum_sq / batch_count
@@ -1033,9 +1040,9 @@ class RunningMeanStd(nn.Module):
 
         new_var = M2 / tot_count
 
-        self.mean = new_mean
-        self.var = new_var
-        self.count = tot_count
+        self.mean.copy_(new_mean)
+        self.var.copy_(new_var)
+        self.count.copy_(tot_count)
 
     def forward(self, x: torch.Tensor, shift_mean: bool = True) -> torch.Tensor:
         target_dtype = x.dtype

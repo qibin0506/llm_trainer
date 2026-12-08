@@ -14,7 +14,10 @@
 """
 
 from typing import Optional, Mapping, Tuple, Protocol, Dict, Any, List
+import copy
+from dataclasses import replace
 import gc
+import time
 import concurrent.futures
 import inspect
 from contextlib import contextmanager
@@ -36,6 +39,53 @@ from .generate_utils import batch_generate, generate
 from .partition_utils import get_full_state_dict_on_rank0, unwrap_model,  unwrap_model_for_generation
 
 
+def _build_gen_model(
+        model_config: ModelConfig,
+        generation_device: str,
+        dtype: Optional[torch.dtype] = None,
+) -> torch.nn.Module:
+    """构建独立推理模型副本；VLM 模式下深拷贝 nn.Module 类型的 vision_tower，防止与训练模型共享参数实例导致 ZeRO-3 切分或设备冲突。"""
+    target_dtype = dtype if dtype is not None else get_dtype()
+    if isinstance(model_config, VLMConfig):
+        if isinstance(model_config.vision_tower, torch.nn.Module):
+            isolated_config = replace(model_config, vision_tower=copy.deepcopy(model_config.vision_tower))
+            isolated_config._num_kv_heads_explicit = getattr(model_config, "_num_kv_heads_explicit", False)
+        else:
+            isolated_config = model_config
+        gen_model = VlmModel(isolated_config).to(generation_device, target_dtype)
+    else:
+        gen_model = LlmModel(model_config).to(generation_device, target_dtype)
+    gen_model.eval()
+    for param in gen_model.parameters():
+        param.requires_grad = False
+    return gen_model
+
+
+def _resolve_generation_device(generation_device_mapping: Optional[Mapping[str, str]]) -> str:
+    cur_dev = TrainerTools().parallel.device
+    if generation_device_mapping is None:
+        return cur_dev
+    if cur_dev in generation_device_mapping:
+        return generation_device_mapping[cur_dev]
+    if ":" not in str(cur_dev):
+        indexed_dev = f"{cur_dev}:0"
+        if indexed_dev in generation_device_mapping:
+            return generation_device_mapping[indexed_dev]
+    raise KeyError(
+        f"Current device '{cur_dev}' not found in generation_device_mapping keys "
+        f"{list(generation_device_mapping.keys())}."
+    )
+
+
+def _resolve_vlm_image_tok(gen_model: Optional[torch.nn.Module]) -> Optional[int]:
+    image_tok = None
+    if gen_model is not None and hasattr(gen_model, "vlm_config"):
+        image_tok = getattr(gen_model.vlm_config, "image_tok", None)
+    if image_tok is None:
+        image_tok = getattr(TrainerTools().tokenizer, "image", None)
+    return image_tok
+
+
 def _compute_image_counts_per_sample(
         prompts: torch.Tensor,
         gen_model: Optional[torch.nn.Module],
@@ -43,9 +93,7 @@ def _compute_image_counts_per_sample(
         already_expanded: bool = True,
 ) -> Optional[List[int]]:
     """按样本统计实际包含的图像张数，用于根据前缀和精确切片 pixel_values。"""
-    image_tok = getattr(TrainerTools().tokenizer, "image", None)
-    if image_tok is None and gen_model is not None and hasattr(gen_model, "vlm_config"):
-        image_tok = getattr(gen_model.vlm_config, "image_tok", None)
+    image_tok = _resolve_vlm_image_tok(gen_model)
     if image_tok is None:
         return None
 
@@ -190,7 +238,7 @@ class GenerationServiceBase:
             unpack_offset = 0
             for name, param, numel, param_shape in params_list:
                 param_slice = valid_buffer[unpack_offset: unpack_offset + numel].view(param_shape)
-                param.data.copy_(param_slice.to(gen_device))
+                param.data.copy_(param_slice.to(device=gen_device, dtype=param.dtype))
                 unpack_offset += numel
 
             _synchronize_cross_device()
@@ -198,33 +246,59 @@ class GenerationServiceBase:
             bucket_offsets[dtype] = 0
             params_list.clear()
 
+        # 按底层存储去重（处理 tie_word_embeddings 等共享权重），既避免重复广播大词表，
+        # 也防止 state_dict 缺少某个绑定别名时回退旧权重覆盖已同步的共享存储
+        unique_entries = []
+        seen_storage = {}
         for name, param in sorted(self.gen_model.state_dict().items(), key=lambda x: x[0]):
-            dtype = param.dtype
+            storage_key = (param.data_ptr(), param.numel(), param.dtype)
+            if storage_key not in seen_storage:
+                seen_storage[storage_key] = [name]
+                unique_entries.append((seen_storage[storage_key], param))
+            else:
+                seen_storage[storage_key].append(name)
+
+        def _resolve_src_tensor(names, param):
+            if state_dict is not None:
+                for n in names:
+                    if n in state_dict:
+                        return state_dict[n]
+            return param.data
+
+        for names, param in unique_entries:
+            primary_name = names[0]
+            # NCCL 不支持 torch.bool、Gloo 不支持 torch.bfloat16 集合通信，统一经由兼容类型桶传输并在解包时还原
+            if param.dtype == torch.bool:
+                comm_dtype = torch.uint8
+            elif param.dtype == torch.bfloat16 and dist.get_backend() == 'gloo':
+                comm_dtype = torch.float32
+            else:
+                comm_dtype = param.dtype
             numel = param.numel()
-            buffer, offset, params_list = get_bucket(dtype)
+            buffer, offset, params_list = get_bucket(comm_dtype)
 
             if numel > buffer.numel():
-                flush_bucket(dtype)
+                flush_bucket(comm_dtype)
                 if TrainerTools().parallel.is_main_process:
-                    src_tensor = state_dict[name] if (state_dict is not None and name in state_dict) else param.data
-                    src_tensor = src_tensor.to(comm_device, dtype=param.dtype).contiguous()
+                    src_tensor = _resolve_src_tensor(names, param)
+                    src_tensor = src_tensor.to(comm_device, dtype=comm_dtype).contiguous()
                 else:
-                    src_tensor = torch.empty_like(param.data, device=comm_device)
+                    src_tensor = torch.empty(param.shape, dtype=comm_dtype, device=comm_device)
                 dist.broadcast(src_tensor, src=0)
-                param.data.copy_(src_tensor.to(gen_device))
+                param.data.copy_(src_tensor.to(device=gen_device, dtype=param.dtype))
                 _synchronize_cross_device()
                 continue
 
             if offset + numel > buffer.numel():
-                flush_bucket(dtype)
-                buffer, offset, params_list = get_bucket(dtype)
+                flush_bucket(comm_dtype)
+                buffer, offset, params_list = get_bucket(comm_dtype)
 
             if TrainerTools().parallel.is_main_process:
-                src_tensor = state_dict[name] if (state_dict is not None and name in state_dict) else param.data
-                buffer[offset: offset + numel].copy_(src_tensor.reshape(-1))
+                src_tensor = _resolve_src_tensor(names, param)
+                buffer[offset: offset + numel].copy_(src_tensor.to(dtype=comm_dtype).reshape(-1))
 
-            params_list.append((name, param, numel, param.shape))
-            bucket_offsets[dtype] += numel
+            params_list.append((primary_name, param, numel, param.shape))
+            bucket_offsets[comm_dtype] += numel
 
         for dtype in sorted(buckets.keys(), key=str):
             flush_bucket(dtype)
@@ -248,7 +322,8 @@ class SyncCentralGenerationService(GenerationServiceBase):
     def __init__(
             self,
             model_config: ModelConfig,
-            generation_device: str
+            generation_device: str,
+            dtype: Optional[torch.dtype] = None
     ):
         """
         初始化中心化集中式生成服务。
@@ -256,20 +331,14 @@ class SyncCentralGenerationService(GenerationServiceBase):
         Args:
             model_config (ModelConfig): 模型结构配置对象（ModelConfig 或 VLMConfig），用于构建 Rank 0 推理模型。
             generation_device (str): Rank 0 上执行生成任务的目标设备（例如 'cuda:0' 或独立推理卡 'cuda:1'）。
+            dtype (Optional[torch.dtype], optional): 推理副本的数据类型，默认 None 时使用 get_dtype()。
         """
         self.generation_device = generation_device
         self.world_size = TrainerTools().parallel.world_size
         self.rank = TrainerTools().parallel.global_rank
 
         if TrainerTools().parallel.is_main_process:
-            if isinstance(model_config, VLMConfig):
-                self.gen_model = VlmModel(model_config).to(self.generation_device, get_dtype())
-            else:
-                self.gen_model = LlmModel(model_config).to(self.generation_device, get_dtype())
-
-            self.gen_model.eval()
-            for param in self.gen_model.parameters():
-                param.requires_grad = False
+            self.gen_model = _build_gen_model(model_config, self.generation_device, dtype=dtype)
         else:
             self.gen_model = None
 
@@ -299,12 +368,14 @@ class SyncCentralGenerationService(GenerationServiceBase):
         """
         state_dict = self._get_clean_state_dict_on_rank0(model)
         if TrainerTools().parallel.is_main_process:
-            self.gen_model.load_state_dict(state_dict)
+            self.gen_model.load_state_dict(state_dict, strict=False)
 
             del state_dict
             gc.collect()
-            empty_cache()
+            empty_cache(self.generation_device)
 
+        if prompt_ids.dim() == 1:
+            prompt_ids = prompt_ids.unsqueeze(0)
         local_prompts = prompt_ids.cpu().tolist()
         gathered_prompts = [None for _ in range(self.world_size)]
         local_pixel_values = pixel_values.detach().cpu() if pixel_values is not None else None
@@ -318,84 +389,99 @@ class SyncCentralGenerationService(GenerationServiceBase):
             gathered_pixel_values[0] = local_pixel_values
 
         gathered_results = [[] for _ in range(self.world_size)]
+        gen_error: Optional[BaseException] = None
+        gen_error_msg: Optional[str] = None
 
         if TrainerTools().parallel.is_main_process:
-            pad_token_id = TrainerTools().tokenizer.pad
-            for target_rank in range(self.world_size):
-                target_prompts = gathered_prompts[target_rank]
-                target_pixel_values = gathered_pixel_values[target_rank]
+            try:
+                pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
+                for target_rank in range(self.world_size):
+                    target_prompts = gathered_prompts[target_rank]
+                    target_pixel_values = gathered_pixel_values[target_rank]
 
-                if task_type == 'eval' and target_rank != 0:
-                    gathered_results[target_rank] = []
-                    continue
+                    if task_type == 'eval' and target_rank != 0:
+                        gathered_results[target_rank] = []
+                        continue
 
-                if not target_prompts:
-                    gathered_results[target_rank] = []
-                    continue
+                    if not target_prompts or len(target_prompts[0]) == 0:
+                        gathered_results[target_rank] = []
+                        continue
 
-                target_prompts_tensor = torch.tensor(target_prompts, dtype=torch.long, device=self.generation_device)
-                attention_mask = build_left_pad_attention_mask(target_prompts_tensor, pad_token_id)
+                    target_prompts_tensor = torch.tensor(target_prompts, dtype=torch.long, device=self.generation_device)
+                    attention_mask = build_left_pad_attention_mask(target_prompts_tensor, pad_token_id)
 
-                orig_tpi = tokens_per_image
-                did_expand = False
-                if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
-                    target_prompts_tensor, attention_mask = batch_repeat_image_tok(
-                        target_prompts_tensor, tokens_per_image, attention_mask
-                    )
-                    did_expand = True
+                    orig_tpi = tokens_per_image
+                    did_expand = False
+                    if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
+                        vlm_image_tok = _resolve_vlm_image_tok(self.gen_model)
+                        if vlm_image_tok is not None:
+                            target_prompts_tensor, attention_mask = batch_repeat_image_tok(
+                                target_prompts_tensor, tokens_per_image, attention_mask, image_tok=vlm_image_tok
+                            )
+                            did_expand = True
 
-                img_counts = None
-                if target_pixel_values is not None:
-                    img_counts = _compute_image_counts_per_sample(
-                        target_prompts_tensor,
-                        self.gen_model,
-                        orig_tpi,
-                        already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
-                    )
+                    img_counts = None
+                    if target_pixel_values is not None:
+                        img_counts = _compute_image_counts_per_sample(
+                            target_prompts_tensor,
+                            self.gen_model,
+                            orig_tpi,
+                            already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
+                        )
 
-                max_new_tokens = max(generate_config.max_new_tokens, 1)
-                completions = []
+                    max_new_tokens = max(generate_config.max_new_tokens, 1)
+                    completions = []
 
-                actual_chunk_size = generate_config.chunked_generate_size
-                if actual_chunk_size is None or actual_chunk_size <= 0:
-                    actual_chunk_size = len(target_prompts_tensor)
+                    actual_chunk_size = generate_config.chunked_generate_size
+                    if actual_chunk_size is None or actual_chunk_size <= 0:
+                        actual_chunk_size = len(target_prompts_tensor)
 
-                for chunk_start in range(0, len(target_prompts_tensor), actual_chunk_size):
-                    chunk_end = min(chunk_start + actual_chunk_size, len(target_prompts_tensor))
-                    chunk_prompts = target_prompts_tensor[chunk_start: chunk_end]
-                    chunk_mask = attention_mask[chunk_start: chunk_end]
+                    for chunk_start in range(0, len(target_prompts_tensor), actual_chunk_size):
+                        chunk_end = min(chunk_start + actual_chunk_size, len(target_prompts_tensor))
+                        chunk_prompts = target_prompts_tensor[chunk_start: chunk_end]
+                        chunk_mask = attention_mask[chunk_start: chunk_end]
 
-                    chunk_pixel_values = _slice_pixel_values_by_indices(
-                        target_pixel_values, img_counts, list(range(chunk_start, chunk_end))
-                    )
+                        chunk_pixel_values = _slice_pixel_values_by_indices(
+                            target_pixel_values, img_counts, list(range(chunk_start, chunk_end))
+                        )
 
-                    out_ids, _ = batch_generate(
-                        model=self.gen_model,
-                        tokens=chunk_prompts,
-                        attention_mask=chunk_mask,
-                        max_new_tokens=max_new_tokens,
-                        temperature=generate_config.temperature,
-                        top_k=generate_config.top_k,
-                        top_p=generate_config.top_p,
-                        repetition_penalty=generate_config.repetition_penalty,
-                        exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                        suppress_tokens=generate_config.suppress_tokens,
-                        pixel_values=chunk_pixel_values,
-                        tokens_per_image=-1,
-                        device=self.generation_device,
-                        return_logits=False,
-                        auto_prefix_cache=generate_config.auto_prefix_cache
-                    )
+                        out_ids, _ = batch_generate(
+                            model=self.gen_model,
+                            tokens=chunk_prompts,
+                            attention_mask=chunk_mask,
+                            max_new_tokens=max_new_tokens,
+                            temperature=generate_config.temperature,
+                            top_k=generate_config.top_k,
+                            top_p=generate_config.top_p,
+                            repetition_penalty=generate_config.repetition_penalty,
+                            exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
+                            suppress_tokens=generate_config.suppress_tokens,
+                            pixel_values=chunk_pixel_values,
+                            tokens_per_image=-1,
+                            device=self.generation_device,
+                            return_logits=False,
+                            auto_prefix_cache=generate_config.auto_prefix_cache
+                        )
 
-                    prompt_len = chunk_prompts.shape[1]
-                    completions.extend(out_ids[:, prompt_len:].cpu().tolist())
+                        prompt_len = chunk_prompts.shape[1]
+                        completions.extend(out_ids[:, prompt_len:].cpu().tolist())
 
-                gathered_results[target_rank] = completions
+                    gathered_results[target_rank] = completions
+
+            except Exception as e:
+                gen_error = e
+                gen_error_msg = f"{type(e).__name__}: {e}"
 
         if self.world_size > 1:
-            results_container = [gathered_results]
+            results_container = [gathered_results, gen_error_msg]
             dist.broadcast_object_list(results_container, src=0)
             gathered_results = results_container[0]
+            gen_error_msg = results_container[1]
+
+        if gen_error is not None:
+            raise gen_error
+        if gen_error_msg is not None:
+            raise RuntimeError(f"SyncCentralGenerationService failed on rank 0: {gen_error_msg}")
 
         return {
             'completions': gathered_results[self.rank]
@@ -421,7 +507,8 @@ class ParallelGenerationService(GenerationServiceBase):
     def __init__(
             self,
             model_config: ModelConfig,
-            generation_device_mapping: Optional[Mapping[str, str]] = None
+            generation_device_mapping: Optional[Mapping[str, str]] = None,
+            dtype: Optional[torch.dtype] = None
     ):
         """
         初始化分布式多卡并行生成服务。
@@ -431,22 +518,13 @@ class ParallelGenerationService(GenerationServiceBase):
             generation_device_mapping (Optional[Mapping[str, str]], optional):
                 训练卡设备到生成卡设备的映射字典。例如 `{"cuda:0": "cuda:2", "cuda:1": "cuda:3"}`。
                 若为 None，则默认各卡在本地相同的训练设备上执行生成。
+            dtype (Optional[torch.dtype], optional): 推理副本的数据类型，默认 None 时使用 get_dtype()。
         """
-        if generation_device_mapping is not None:
-            self.generation_device = generation_device_mapping[TrainerTools().parallel.device]
-        else:
-            self.generation_device = TrainerTools().parallel.device
+        self.generation_device = _resolve_generation_device(generation_device_mapping)
         self.world_size = TrainerTools().parallel.world_size
         self.rank = TrainerTools().parallel.global_rank
 
-        if isinstance(model_config, VLMConfig):
-            self.gen_model = VlmModel(model_config).to(self.generation_device, get_dtype())
-        else:
-            self.gen_model = LlmModel(model_config).to(self.generation_device, get_dtype())
-
-        self.gen_model.eval()
-        for param in self.gen_model.parameters():
-            param.requires_grad = False
+        self.gen_model = _build_gen_model(model_config, self.generation_device, dtype=dtype)
 
     def _eval(
             self,
@@ -475,34 +553,71 @@ class ParallelGenerationService(GenerationServiceBase):
 
         del state_dict
         gc.collect()
-        empty_cache()
+        empty_cache(self.generation_device)
 
-        local_prompts_tensor = prompt_ids.to(self.generation_device)
-        if tokens_per_image is not None and tokens_per_image > 1:
-            from .utils import batch_repeat_image_tok
-            local_prompts_tensor, _ = batch_repeat_image_tok(local_prompts_tensor, tokens_per_image, None)
-            tokens_per_image = -1
+        completions: List[List[int]] = []
+        eval_error: Optional[BaseException] = None
+        eval_error_msg: Optional[str] = None
 
-        max_new_tokens = max(generate_config.max_new_tokens, 1)
-        with torch.no_grad():
-            out_ids = generate(
-                self.gen_model,
-                prompt=local_prompts_tensor,
-                max_new_tokens=max_new_tokens,
-                temperature=generate_config.temperature,
-                top_k=generate_config.top_k,
-                top_p=generate_config.top_p,
-                repetition_penalty=generate_config.repetition_penalty,
-                exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                suppress_tokens=generate_config.suppress_tokens,
-                pixel_values=pixel_values,
-                tokens_per_image=tokens_per_image,
-                device=self.generation_device,
-                return_token=True
-            )
+        if TrainerTools().parallel.is_main_process:
+            try:
+                local_prompts_tensor = prompt_ids.to(self.generation_device)
+                if local_prompts_tensor.dim() == 1:
+                    local_prompts_tensor = local_prompts_tensor.unsqueeze(0)
+                if local_prompts_tensor.numel() > 0:
+                    pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (
+                        TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0
+                    )
+                    attention_mask = build_left_pad_attention_mask(local_prompts_tensor, pad_token_id)
 
-        prompt_len = local_prompts_tensor.shape[1]
-        return [out_ids[prompt_len:].cpu().tolist()]
+                    if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
+                        vlm_image_tok = _resolve_vlm_image_tok(self.gen_model)
+                        if vlm_image_tok is not None:
+                            local_prompts_tensor, attention_mask = batch_repeat_image_tok(
+                                local_prompts_tensor, tokens_per_image, attention_mask, image_tok=vlm_image_tok
+                            )
+                            tokens_per_image = -1
+
+                    if pixel_values is not None:
+                        pixel_values = pixel_values.to(self.generation_device)
+
+                    max_new_tokens = max(generate_config.max_new_tokens, 1)
+                    with torch.no_grad():
+                        out_ids, _ = batch_generate(
+                            model=self.gen_model,
+                            tokens=local_prompts_tensor,
+                            attention_mask=attention_mask,
+                            max_new_tokens=max_new_tokens,
+                            temperature=generate_config.temperature,
+                            top_k=generate_config.top_k,
+                            top_p=generate_config.top_p,
+                            repetition_penalty=generate_config.repetition_penalty,
+                            exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
+                            suppress_tokens=generate_config.suppress_tokens,
+                            pixel_values=pixel_values,
+                            tokens_per_image=tokens_per_image,
+                            auto_prefix_cache=generate_config.auto_prefix_cache,
+                            device=self.generation_device,
+                            return_logits=False,
+                        )
+
+                    prompt_len = local_prompts_tensor.shape[1]
+                    completions = out_ids[:, prompt_len:].cpu().tolist()
+            except Exception as e:
+                eval_error = e
+                eval_error_msg = f"{type(e).__name__}: {e}"
+
+        if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
+            err_list = [eval_error_msg]
+            dist.broadcast_object_list(err_list, src=0)
+            eval_error_msg = err_list[0]
+
+        if eval_error is not None:
+            raise eval_error
+        if eval_error_msg is not None:
+            raise RuntimeError(f"ParallelGenerationService eval failed on rank 0: {eval_error_msg}")
+
+        return completions
 
     def _generate(
             self,
@@ -531,21 +646,28 @@ class ParallelGenerationService(GenerationServiceBase):
 
         del state_dict
         gc.collect()
-        empty_cache()
+        empty_cache(self.generation_device)
 
         local_prompts_tensor = prompt_ids.to(self.generation_device)
-        orig_tpi = tokens_per_image
-        did_expand = False
-        if tokens_per_image is not None and tokens_per_image > 1:
-            from .utils import batch_repeat_image_tok
-            local_prompts_tensor, _ = batch_repeat_image_tok(local_prompts_tensor, tokens_per_image, None)
-            tokens_per_image = -1
-            did_expand = True
-
+        if local_prompts_tensor.dim() == 1:
+            local_prompts_tensor = local_prompts_tensor.unsqueeze(0)
         if local_prompts_tensor.numel() == 0:
             return []
 
-        attention_mask = build_left_pad_attention_mask(local_prompts_tensor, TrainerTools().tokenizer.pad)
+        pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
+        attention_mask = build_left_pad_attention_mask(local_prompts_tensor, pad_token_id)
+
+        orig_tpi = tokens_per_image
+        did_expand = False
+        if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
+            from .utils import batch_repeat_image_tok
+            vlm_image_tok = _resolve_vlm_image_tok(self.gen_model)
+            if vlm_image_tok is not None:
+                local_prompts_tensor, attention_mask = batch_repeat_image_tok(
+                    local_prompts_tensor, tokens_per_image, attention_mask, image_tok=vlm_image_tok
+                )
+                tokens_per_image = -1
+                did_expand = True
         img_counts = None
         if pixel_values is not None:
             img_counts = _compute_image_counts_per_sample(
@@ -701,7 +823,8 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             max_turns: int = 3,
             max_consecutive_errors: int = 3,
             env_timeout: Optional[float] = 30.0,
-            max_workers: Optional[int] = None
+            max_workers: Optional[int] = None,
+            dtype: Optional[torch.dtype] = None
     ):
         """
         初始化多轮强化学习生成服务。
@@ -743,19 +866,8 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
         self.rank = TrainerTools().parallel.global_rank
 
         if self.is_parallel:
-            if generation_device_mapping is not None:
-                self.generation_device = generation_device_mapping[TrainerTools().parallel.device]
-            else:
-                self.generation_device = TrainerTools().parallel.device
-
-            if isinstance(model_config, VLMConfig):
-                self.gen_model = VlmModel(model_config).to(self.generation_device, get_dtype())
-            else:
-                self.gen_model = LlmModel(model_config).to(self.generation_device, get_dtype())
-
-            self.gen_model.eval()
-            for param in self.gen_model.parameters():
-                param.requires_grad = False
+            self.generation_device = _resolve_generation_device(generation_device_mapping)
+            self.gen_model = _build_gen_model(model_config, self.generation_device, dtype=dtype)
         else:
             self.generation_device = TrainerTools().parallel.device
             self.gen_model = None
@@ -763,11 +875,12 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
         self._env_step_accepts_context = True
         try:
             sig = inspect.signature(self.env_step)
+            has_var_pos = any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values())
             pos_params = [
                 p for p in sig.parameters.values()
                 if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
             ]
-            if len(pos_params) == 1:
+            if not has_var_pos and len(pos_params) < 4:
                 self._env_step_accepts_context = False
         except Exception: ...
 
@@ -790,7 +903,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             self._sync_weights(state_dict)
             del state_dict
             gc.collect()
-            empty_cache()
+            empty_cache(self.generation_device)
             with torch.no_grad():
                 yield self.gen_model, self.generation_device
         else:
@@ -868,42 +981,68 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             Dict[str, Any]: 评测结果字典，包含 completions, dones, generation_masks 与 feedbacks。
         """
         tokenizer = TrainerTools().tokenizer
-        pad_token_id = tokenizer.pad
+        pad_token_id = tokenizer.pad if tokenizer.pad is not None else (tokenizer.end if tokenizer.end is not None else 0)
 
+        completions = []
+        eval_error: Optional[BaseException] = None
+        eval_error_msg: Optional[str] = None
         with self._get_generation_model_context(model) as (gen_model, gen_device):
-            prompt_ids = prompt_ids.to(gen_device)
-            if pixel_values is not None:
-                pixel_values = pixel_values.to(gen_device)
+            if TrainerTools().parallel.is_main_process:
+                try:
+                    prompt_ids = prompt_ids.to(gen_device)
+                    if prompt_ids.dim() == 1:
+                        prompt_ids = prompt_ids.unsqueeze(0)
+                    if prompt_ids.numel() > 0:
+                        if pixel_values is not None:
+                            pixel_values = pixel_values.to(gen_device)
 
-            if tokens_per_image is not None and tokens_per_image > 1:
-                from .utils import batch_repeat_image_tok
-                prompt_ids, _ = batch_repeat_image_tok(prompt_ids, tokens_per_image, None)
-                tokens_per_image = -1
+                        attention_mask = build_left_pad_attention_mask(prompt_ids, pad_token_id)
+                        if isinstance(gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
+                            vlm_image_tok = _resolve_vlm_image_tok(gen_model)
+                            if vlm_image_tok is not None:
+                                prompt_ids, attention_mask = batch_repeat_image_tok(
+                                    prompt_ids, tokens_per_image, attention_mask, image_tok=vlm_image_tok
+                                )
+                                tokens_per_image = -1
+                        prompt_len = prompt_ids.shape[1]
+                        max_new_tokens = max(generate_config.max_new_tokens, 1)
 
-            attention_mask = build_left_pad_attention_mask(prompt_ids, pad_token_id)
-            prompt_len = prompt_ids.shape[1]
-            max_new_tokens = max(generate_config.max_new_tokens, 1)
+                        out_ids, _ = batch_generate(
+                            model=gen_model,
+                            tokens=prompt_ids,
+                            attention_mask=attention_mask,
+                            max_new_tokens=max_new_tokens,
+                            temperature=generate_config.temperature,
+                            top_p=generate_config.top_p,
+                            top_k=generate_config.top_k,
+                            repetition_penalty=generate_config.repetition_penalty,
+                            exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
+                            suppress_tokens=generate_config.suppress_tokens,
+                            device=gen_device,
+                            pixel_values=pixel_values,
+                            tokens_per_image=tokens_per_image,
+                            auto_prefix_cache=generate_config.auto_prefix_cache,
+                            return_logits=False
+                        )
+                        completions = out_ids[:, prompt_len:].cpu().tolist()
+                except Exception as e:
+                    eval_error = e
+                    eval_error_msg = f"{type(e).__name__}: {e}"
 
-            out_ids, _ = batch_generate(
-                model=gen_model,
-                tokens=prompt_ids,
-                attention_mask=attention_mask,
-                max_new_tokens=max_new_tokens,
-                temperature=generate_config.temperature,
-                top_p=generate_config.top_p,
-                top_k=generate_config.top_k,
-                repetition_penalty=generate_config.repetition_penalty,
-                exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                suppress_tokens=generate_config.suppress_tokens,
-                device=gen_device,
-                pixel_values=pixel_values,
-                tokens_per_image=tokens_per_image,
-                auto_prefix_cache=generate_config.auto_prefix_cache,
-                return_logits=False
-            )
+            if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
+                err_list = [eval_error_msg]
+                dist.broadcast_object_list(err_list, src=0)
+                eval_error_msg = err_list[0]
 
-        empty_cache()
-        completions = out_ids[:, prompt_len:].cpu().tolist()
+            if not self.is_parallel:
+                TrainerTools().parallel.wait('eval')
+
+        empty_cache(gen_device if 'gen_device' in locals() else self.generation_device)
+
+        if eval_error is not None:
+            raise eval_error
+        if eval_error_msg is not None:
+            raise RuntimeError(f"Eval failed on rank 0: {eval_error_msg}")
 
         return {
             'completions': completions,
@@ -951,18 +1090,31 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
 
         tokenizer = TrainerTools().tokenizer
         comm_device = TrainerTools().parallel.device
-        pad_token_id = tokenizer.pad
+        pad_token_id = tokenizer.pad if tokenizer.pad is not None else (tokenizer.end if tokenizer.end is not None else 0)
 
         with self._get_generation_model_context(model) as (gen_model, gen_device):
             prompt_ids = prompt_ids.to(gen_device)
+            if prompt_ids.dim() == 1:
+                prompt_ids = prompt_ids.unsqueeze(0)
             if pixel_values is not None:
                 pixel_values = pixel_values.to(gen_device)
 
             orig_tpi = tokens_per_image
             did_expand = False
-            if tokens_per_image is not None and tokens_per_image > 1:
+            is_vlm = isinstance(gen_model, VlmModel)
+            if is_vlm:
+                image_tok_id = _resolve_vlm_image_tok(gen_model)
+            else:
+                image_tok_id = None
+            effective_suppress_tokens = list(generate_config.suppress_tokens) if generate_config.suppress_tokens else []
+            if is_vlm and image_tok_id is not None and image_tok_id not in effective_suppress_tokens:
+                effective_suppress_tokens.append(image_tok_id)
+            effective_suppress_tokens = effective_suppress_tokens if effective_suppress_tokens else None
+
+            if is_vlm and tokens_per_image is not None and tokens_per_image > 1 and image_tok_id is not None:
                 from .utils import batch_repeat_image_tok
-                prompt_ids, _ = batch_repeat_image_tok(prompt_ids, tokens_per_image, None)
+                init_mask = build_left_pad_attention_mask(prompt_ids, pad_token_id)
+                prompt_ids, _ = batch_repeat_image_tok(prompt_ids, tokens_per_image, init_mask, image_tok=image_tok_id)
                 tokens_per_image = -1
                 did_expand = True
 
@@ -1031,12 +1183,17 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
 
                     attention_mask = build_left_pad_attention_mask(active_prompts, pad_token_id)
 
-                    # 计算活跃样本的最大剩余预算，避免生成步数超出预算限制
+                    # 计算活跃样本的最大剩余预算，避免生成步数超出预算或 max_position_embeddings 限制
                     max_active_budget = max(
                         (max(max_completion_budget - len(trajectories[i]), 1) for i in active_indices),
                         default=1
                     )
-                    local_remaining_max_tokens = max_active_budget
+                    model_cfg = getattr(gen_model, "config", None)
+                    max_pos_emb = getattr(model_cfg, "max_position_embeddings", None)
+                    if max_pos_emb is not None:
+                        local_remaining_max_tokens = min(max_active_budget, max(1, max_pos_emb - cur_prompt_len))
+                    else:
+                        local_remaining_max_tokens = max_active_budget
 
                 remaining_max_tokens = local_remaining_max_tokens
 
@@ -1062,7 +1219,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                             top_k=generate_config.top_k,
                             repetition_penalty=generate_config.repetition_penalty,
                             exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                            suppress_tokens=generate_config.suppress_tokens,
+                            suppress_tokens=effective_suppress_tokens,
                             device=gen_device,
                             pixel_values=chunk_pixel_values,
                             tokens_per_image=tokens_per_image,
@@ -1089,7 +1246,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         top_k=generate_config.top_k,
                         repetition_penalty=generate_config.repetition_penalty,
                         exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                        suppress_tokens=generate_config.suppress_tokens,
+                        suppress_tokens=effective_suppress_tokens,
                         device=gen_device,
                         pixel_values=active_pixel_values,
                         tokens_per_image=tokens_per_image,
@@ -1097,7 +1254,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         return_logits=False
                     )
 
-                empty_cache()
+                empty_cache(gen_device if 'gen_device' in locals() else self.generation_device)
 
                 next_prompts_list = [None] * batch_size
                 batch_budget_exhausted = [False] * batch_size
@@ -1121,6 +1278,9 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         else:
                             valid_new_tokens = []
 
+                        if is_vlm and image_tok_id is not None:
+                            valid_new_tokens = [t for t in valid_new_tokens if t != image_tok_id]
+
                         rem_budget = max(max_completion_budget - len(trajectories[global_idx]), 0)
                         if len(valid_new_tokens) >= rem_budget:
                             valid_new_tokens = valid_new_tokens[:rem_budget]
@@ -1137,36 +1297,91 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                 results_dict = {}
                 if tasks:
                     workers = self.max_workers if (self.max_workers and self.max_workers > 0) else min(32, max(1, len(tasks)))
-                    executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                    executors = [concurrent.futures.ThreadPoolExecutor(max_workers=workers)]
+                    current_executor = executors[0]
                     try:
-                        future_to_idx = {
-                            executor.submit(self._call_env_step, idx, p_ids, hist_toks, text): (idx, toks)
-                            for (idx, toks, p_ids, hist_toks, text) in tasks
-                        }
-
                         if self.env_timeout is not None and self.env_timeout > 0:
-                            done, not_done = concurrent.futures.wait(
-                                future_to_idx.keys(),
-                                timeout=self.env_timeout
-                            )
+                            # 滑动窗口调度：按任务在工作线程中实际开始执行的时刻计算超时，
+                            # 且当卡死线程占满当前线程池时启用备用池，防止排队任务被级联误判超时
+                            pending_idx = 0
+                            hung_in_current = 0
+                            started_at: Dict[int, float] = {}
+                            in_flight: Dict[concurrent.futures.Future, Tuple[int, int, List[int]]] = {}
 
-                            for future in done:
-                                idx, valid_new_tokens = future_to_idx[future]
-                                try:
-                                    is_done, feedback = future.result()
-                                    is_exception = False
-                                except Exception as e:
-                                    is_done, feedback = False, f"Error: {str(e)}"
-                                    is_exception = True
-                                results_dict[idx] = (is_done, feedback, valid_new_tokens, is_exception)
+                            def _run_env_step(task_key: int, idx: int, p_ids, hist_toks, text: str):
+                                started_at[task_key] = time.monotonic()
+                                return self._call_env_step(idx, p_ids, hist_toks, text)
 
-                            for future in not_done:
-                                idx, valid_new_tokens = future_to_idx[future]
-                                future.cancel()
-                                is_done, feedback = False, f"TimeoutError: Environment step exceeded timeout of {self.env_timeout}s"
-                                is_exception = True
-                                results_dict[idx] = (is_done, feedback, valid_new_tokens, is_exception)
+                            def _fill_slots():
+                                nonlocal pending_idx, current_executor, hung_in_current
+                                if hung_in_current >= workers and pending_idx < len(tasks):
+                                    current_executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
+                                    executors.append(current_executor)
+                                    hung_in_current = 0
+                                max_active = max(1, workers - hung_in_current)
+                                while pending_idx < len(tasks) and len(in_flight) < max_active:
+                                    task_key = pending_idx
+                                    idx, toks, p_ids, hist_toks, text = tasks[pending_idx]
+                                    pending_idx += 1
+                                    fut = current_executor.submit(_run_env_step, task_key, idx, p_ids, hist_toks, text)
+                                    in_flight[fut] = (task_key, idx, toks)
+
+                            _fill_slots()
+                            while in_flight:
+                                now = time.monotonic()
+                                expired = [
+                                    fut for fut, (task_key, _, _) in in_flight.items()
+                                    if task_key in started_at and (now - started_at[task_key]) >= self.env_timeout
+                                ]
+                                if expired:
+                                    for fut in expired:
+                                        _, idx, valid_new_tokens = in_flight.pop(fut)
+                                        if fut.done():
+                                            try:
+                                                is_done, feedback = fut.result()
+                                                is_exception = False
+                                            except Exception as e:
+                                                is_done, feedback = False, f"Error: {str(e)}"
+                                                is_exception = True
+                                        else:
+                                            fut.cancel()
+                                            hung_in_current += 1
+                                            is_done, feedback = False, f"TimeoutError: Environment step exceeded timeout of {self.env_timeout}s"
+                                            is_exception = True
+                                        results_dict[idx] = (is_done, feedback, valid_new_tokens, is_exception)
+                                    _fill_slots()
+                                    continue
+
+                                remaining_times = [
+                                    self.env_timeout - (now - started_at[task_key])
+                                    for (task_key, _, _) in in_flight.values()
+                                    if task_key in started_at
+                                ]
+                                if remaining_times:
+                                    wait_timeout = max(0.0, min(remaining_times))
+                                else:
+                                    wait_timeout = min(0.05, self.env_timeout)
+
+                                done, _ = concurrent.futures.wait(
+                                    in_flight.keys(),
+                                    timeout=wait_timeout,
+                                    return_when=concurrent.futures.FIRST_COMPLETED
+                                )
+                                for fut in done:
+                                    _, idx, valid_new_tokens = in_flight.pop(fut)
+                                    try:
+                                        is_done, feedback = fut.result()
+                                        is_exception = False
+                                    except Exception as e:
+                                        is_done, feedback = False, f"Error: {str(e)}"
+                                        is_exception = True
+                                    results_dict[idx] = (is_done, feedback, valid_new_tokens, is_exception)
+                                _fill_slots()
                         else:
+                            future_to_idx = {
+                                current_executor.submit(self._call_env_step, idx, p_ids, hist_toks, text): (idx, toks)
+                                for (idx, toks, p_ids, hist_toks, text) in tasks
+                            }
                             for future in concurrent.futures.as_completed(future_to_idx):
                                 idx, valid_new_tokens = future_to_idx[future]
                                 try:
@@ -1177,10 +1392,11 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                                     is_exception = True
                                 results_dict[idx] = (is_done, feedback, valid_new_tokens, is_exception)
                     finally:
-                        try:
-                            executor.shutdown(wait=False, cancel_futures=True)
-                        except TypeError:
-                            executor.shutdown(wait=False)
+                        for ex in executors:
+                            try:
+                                ex.shutdown(wait=False, cancel_futures=True)
+                            except TypeError:
+                                ex.shutdown(wait=False)
 
                 for idx, (is_done, feedback, valid_new_tokens, is_exception) in results_dict.items():
                     last_feedbacks[idx] = feedback
@@ -1213,8 +1429,15 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         feedback_text = f"\nError formatting feedback: {str(e)}\n"
                         feedback_tokens = tokenizer.encode(feedback_text)
 
+                    if is_vlm and image_tok_id is not None:
+                        if feedback_tokens:
+                            feedback_tokens = [t for t in feedback_tokens if t != image_tok_id]
+                        safe_new_tokens = [t for t in valid_new_tokens if t != image_tok_id]
+                    else:
+                        safe_new_tokens = valid_new_tokens
+
                     remaining_capacity = max_completion_budget - len(trajectories[idx])
-                    next_prompt_len = unpadded_prompt.size(0) + len(valid_new_tokens) + len(feedback_tokens)
+                    next_prompt_len = unpadded_prompt.size(0) + len(safe_new_tokens) + len(feedback_tokens)
                     model_cfg = getattr(gen_model, "config", None)
                     max_pos_emb = getattr(model_cfg, "max_position_embeddings", None)
                     exceeds_max_pos = (max_pos_emb is not None and next_prompt_len >= max_pos_emb)
@@ -1234,7 +1457,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
 
                     next_prompt = torch.cat([
                         unpadded_prompt,
-                        torch.tensor(valid_new_tokens + feedback_tokens, dtype=torch.long, device=gen_device)
+                        torch.tensor(safe_new_tokens + feedback_tokens, dtype=torch.long, device=gen_device)
                     ])
                     next_prompts_list[idx] = next_prompt
 
@@ -1251,6 +1474,9 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         reversed_prompts, batch_first=True, padding_value=pad_token_id
                     )
                     current_prompts = padded_reversed.flip(dims=(1,))
+
+            if not self.is_parallel:
+                TrainerTools().parallel.wait('multi_turn_rollout')
 
         return {
             'completions': trajectories,

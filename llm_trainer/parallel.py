@@ -33,18 +33,51 @@ def _detect_device_and_backend() -> Tuple[str, str]:
 
 class Parallel(ABC):
     def __init__(self, init_process_group: bool = True, use_parallel: bool = True):
-        self._global_rank: int = int(os.environ.get('RANK', -1))
-        self._local_rank: int = int(os.environ.get('LOCAL_RANK', -1))
-        self._world_size: int = int(os.environ.get('WORLD_SIZE', 1))
+        def _env_int(*keys: str, default: int) -> int:
+            for k in keys:
+                val = os.environ.get(k)
+                if val is not None and val != "":
+                    return int(val)
+            return default
+
+        self._global_rank: int = _env_int(
+            'RANK', 'OMPI_COMM_WORLD_RANK', 'SLURM_PROCID', 'PMI_RANK', 'PMIX_RANK', default=-1
+        )
+        self._local_rank: int = _env_int(
+            'LOCAL_RANK', 'OMPI_COMM_WORLD_LOCAL_RANK', 'SLURM_LOCALID', 'PMI_LOCAL_RANK', 'PMIX_LOCAL_RANK', default=-1
+        )
+        self._world_size: int = _env_int(
+            'WORLD_SIZE', 'OMPI_COMM_WORLD_SIZE', 'SLURM_NTASKS', 'PMI_SIZE', 'PMIX_SIZE', default=1
+        )
+
+        if dist.is_available() and dist.is_initialized():
+            if self._global_rank == -1:
+                self._global_rank = dist.get_rank()
+            self._world_size = dist.get_world_size()
 
         self.device_type, self.dist_backend = _detect_device_and_backend()
-        self._use_parallel: bool = use_parallel and (self._global_rank != -1)
+        self._use_parallel: bool = use_parallel and (
+            self._global_rank != -1 or (dist.is_available() and dist.is_initialized())
+        )
         self._sampler: Optional[DistributedSampler] = None
         self.model: Optional[nn.Module] = None
 
         self._setup_hardware()
+        if self._global_rank >= 0:
+            os.environ.setdefault("RANK", str(self._global_rank))
+            os.environ.setdefault("WORLD_SIZE", str(self._world_size))
+            if self._local_rank >= 0:
+                os.environ.setdefault("LOCAL_RANK", str(self._local_rank))
+
         if self._use_parallel and init_process_group and not dist.is_initialized():
-            dist.init_process_group(backend=self.dist_backend)
+            if self._global_rank >= 0:
+                dist.init_process_group(
+                    backend=self.dist_backend,
+                    rank=self._global_rank,
+                    world_size=self._world_size,
+                )
+            else:
+                dist.init_process_group(backend=self.dist_backend)
 
         if self._use_parallel:
             atexit.register(self._cleanup_process_group)
@@ -61,16 +94,30 @@ class Parallel(ABC):
                 torch.set_float32_matmul_precision('high')
                 torch.backends.cuda.matmul.allow_tf32 = True
                 torch.backends.cudnn.allow_tf32 = True
-            except: ...
+            except Exception: ...
 
-        if self._use_parallel and self._local_rank != -1:
-            self.device = f"{self.device_type}:{self._local_rank}"
-            if self.device_type == 'cuda':
-                torch.cuda.set_device(self._local_rank)
-            elif self.device_type == 'npu':
-                torch.npu.set_device(self._local_rank)
-            elif self.device_type == 'mlu':
-                torch.mlu.set_device(self._local_rank)
+        if self._use_parallel and self.device_type in ('cuda', 'npu', 'mlu'):
+            if self._local_rank == -1 and self._global_rank >= 0:
+                if self.device_type == 'cuda' and torch.cuda.is_available():
+                    dev_count = max(1, torch.cuda.device_count())
+                    self._local_rank = self._global_rank % dev_count
+                elif self.device_type == 'npu' and hasattr(torch, 'npu') and torch.npu.is_available():
+                    dev_count = max(1, torch.npu.device_count())
+                    self._local_rank = self._global_rank % dev_count
+                elif self.device_type == 'mlu' and hasattr(torch, 'mlu') and torch.mlu.is_available():
+                    dev_count = max(1, torch.mlu.device_count())
+                    self._local_rank = self._global_rank % dev_count
+
+            if self._local_rank != -1:
+                self.device = f"{self.device_type}:{self._local_rank}"
+                if self.device_type == 'cuda':
+                    torch.cuda.set_device(self._local_rank)
+                elif self.device_type == 'npu':
+                    torch.npu.set_device(self._local_rank)
+                elif self.device_type == 'mlu':
+                    torch.mlu.set_device(self._local_rank)
+            else:
+                self.device = self.device_type
         else:
             self.device = self.device_type
 
@@ -110,10 +157,12 @@ class Parallel(ABC):
             except Exception: ...
 
     def destroy(self):
-        if self._use_parallel and dist.is_initialized():
-            try:
-                dist.barrier()
-            except Exception: ...
+        if dist.is_available() and dist.is_initialized():
+            if self.world_size > 1:
+                try:
+                    dist.barrier()
+                except Exception: ...
+            self._cleanup_process_group()
 
     @property
     def parallel_train(self) -> bool:
@@ -164,12 +213,29 @@ class DsParallel(Parallel):
                 os.environ.setdefault("LOCAL_RANK", "0")
                 os.environ.setdefault("WORLD_SIZE", "1")
                 os.environ.setdefault("MASTER_ADDR", "127.0.0.1")
+                if self.device_type in ('cuda', 'npu', 'mlu') and ':' not in str(self.device):
+                    local_rank = max(0, int(os.environ.get("LOCAL_RANK", "0")))
+                    self.device = f"{self.device_type}:{local_rank}"
+                    if self.device_type == 'cuda':
+                        torch.cuda.set_device(local_rank)
+                    elif self.device_type == 'npu':
+                        torch.npu.set_device(local_rank)
+                    elif self.device_type == 'mlu':
+                        torch.mlu.set_device(local_rank)
                 if "MASTER_PORT" not in os.environ:
                     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
                         s.bind(("", 0))
                         os.environ["MASTER_PORT"] = str(s.getsockname()[1])
                 atexit.register(self._cleanup_process_group)
             deepspeed.init_distributed(dist_backend=self.dist_backend)
+
+        if dist.is_available() and dist.is_initialized():
+            self._global_rank = dist.get_rank()
+            self._world_size = dist.get_world_size()
+            if self._world_size > 1:
+                self._use_parallel = True
+                if self._local_rank == -1 and self.device_type in ('cuda', 'npu', 'mlu'):
+                    self._setup_hardware()
 
     def process(
             self,

@@ -27,7 +27,7 @@ from .utils import (
     build_completion_mask,
     build_left_pad_attention_mask
 )
-from .checkpoint import save_checkpoint, save_steps, restore_rng_state_dict
+from .checkpoint import save_checkpoint, save_steps, restore_rng_state_dict, preserve_rng_state
 from .partition_utils import unwrap_model_for_generation, zero3_trace_guard, add_fused_log_prob_head
 
 
@@ -58,6 +58,13 @@ class GRPOTrainer(BaseTrainer):
             eval_prompts: List[str]
     ):
         self.grpo_config = train_config.grpo_config
+        grpo_batch_size = self.grpo_config.grpo_batch_size
+        grad_accum_steps = max(1, self.grpo_config.gradient_accumulation_steps)
+        assert grpo_batch_size > 0, f'grpo_batch_size must be > 0, got {grpo_batch_size}'
+        total_generated_seqs = train_config.batch_size * self.grpo_config.group_size
+        assert total_generated_seqs % (grpo_batch_size * grad_accum_steps) == 0, \
+            '(batch_size * group_size) % (grpo_batch_size * gradient_accumulation_steps) must be zero!'
+
         self.chunked_log_probs_size = self.grpo_config.chunked_log_probs_size
         self.rollout_eval_batch_size = self.grpo_config.rollout_eval_batch_size
         super().__init__(
@@ -68,13 +75,9 @@ class GRPOTrainer(BaseTrainer):
             return_logits=self.chunked_log_probs_size is None
         )
 
-        grpo_batch_size = self.grpo_config.grpo_batch_size
-        total_generated_seqs = train_config.batch_size * self.grpo_config.group_size
-        assert total_generated_seqs % (grpo_batch_size * self.gradient_accumulation_steps) == 0, \
-            '(batch_size * group_size) % (grpo_batch_size * gradient_accumulation_steps) must be zero!'
-
         self.reward_func = reward_func
-        self.ref_model = self._init_ref_model()
+        with preserve_rng_state():
+            self.ref_model = self._init_ref_model()
         self.criterion = self._init_loss()
 
         if self.grpo_config.loss_type == "luspo" and self.grpo_config.loss_importance_sampling_level != "sequence":
@@ -94,6 +97,13 @@ class GRPOTrainer(BaseTrainer):
 
         # 校验 CISPO 的 loss_clip_eps_high 配置合理性（CISPO 中该参数代表比率绝对上界，推荐值为 5.0）
         if self.grpo_config.loss_type == "cispo":
+            overridden_from = getattr(self.grpo_config, "_cispo_eps_high_overridden_from", None)
+            if overridden_from is not None and TrainerTools().parallel.is_main_process:
+                Logger.std_log(
+                    f"[Warning] `loss_type` is 'cispo', where `loss_clip_eps_high` represents the absolute upper bound "
+                    f"for importance sampling ratios (recommended: 5.0 in ScaleRL). "
+                    f"Auto-calibrated `loss_clip_eps_high` from {overridden_from} to {self.grpo_config.loss_clip_eps_high}."
+                )
             eff_eps_high = (
                 self.grpo_config.loss_clip_eps_high
                 if self.grpo_config.loss_clip_eps_high is not None
@@ -124,7 +134,11 @@ class GRPOTrainer(BaseTrainer):
 
         # 校验生成采样参数与策略求值分布的一致性
         gen_cfg = self.grpo_config.generate_config
-        if gen_cfg.top_p < 1.0 or (gen_cfg.top_k is not None and gen_cfg.top_k > 0) or gen_cfg.repetition_penalty != 1.0:
+        if (
+            (gen_cfg.top_p is not None and gen_cfg.top_p < 1.0)
+            or (gen_cfg.top_k is not None and gen_cfg.top_k > 0)
+            or (gen_cfg.repetition_penalty is not None and gen_cfg.repetition_penalty != 1.0)
+        ):
             if TrainerTools().parallel.is_main_process:
                 Logger.std_log(
                     f"[Warning] Rollout generate_config uses truncation or penalties (top_p={gen_cfg.top_p}, "
@@ -236,7 +250,7 @@ class GRPOTrainer(BaseTrainer):
         def _step_forward(inp_ids, att_mask, comp_ids, comp_mask):
             guard = zero3_trace_guard(model) if is_no_grad else nullcontext()
             with guard:
-                pos_ids = calc_position_ids(att_mask)
+                pos_ids = calc_position_ids(att_mask) if att_mask is not None else None
                 comp_len = comp_ids.size(1)
 
                 temperature = self.grpo_config.generate_config.temperature or 1.0
@@ -253,8 +267,12 @@ class GRPOTrainer(BaseTrainer):
 
                 if isinstance(outputs, dict) and 'log_probs' in outputs:
                     log_probs = outputs['log_probs']
-                    if log_probs.size(1) > comp_len:
+                    if comp_len == 0:
+                        log_probs = log_probs[:, :0]
+                    elif log_probs.size(1) > comp_len:
                         log_probs = log_probs[:, -comp_len:]
+                elif comp_len == 0:
+                    log_probs = outputs['logits'].new_empty((inp_ids.size(0), 0), dtype=torch.float32)
                 else:
                     logits_completion = outputs['logits'][:, :-1, :][:, -comp_len:, :].float()
                     if temperature != 1.0:
@@ -337,7 +355,27 @@ class GRPOTrainer(BaseTrainer):
                 rewards_tensor.float(),
                 torch.zeros_like(rewards_tensor, dtype=torch.float32)
             )
-            trajectory_rewards = masked_rewards.sum(dim=-1)
+            if gamma == 1.0:
+                trajectory_rewards = masked_rewards.sum(dim=-1)
+            else:
+                # 按有效 Action 步序施加时间折扣，与 token-level PRM 的因果折扣语义保持一致
+                action_steps = (loss_mask.long().cumsum(dim=-1) - 1).clamp(min=0)
+                discounts = torch.pow(
+                    torch.tensor(gamma, device=rewards_tensor.device, dtype=torch.float32),
+                    action_steps.float()
+                )
+                trajectory_rewards = torch.where(
+                    loss_mask,
+                    masked_rewards * discounts,
+                    torch.zeros_like(masked_rewards)
+                ).sum(dim=-1)
+            # 2D 稠密奖励下，空补全（无任何有效 action token）求和为 0.0 会污染组内基线（尤其奖励偏负时），置为 NaN 剔除
+            has_valid_action = loss_mask.any(dim=-1)
+            trajectory_rewards = torch.where(
+                has_valid_action,
+                trajectory_rewards,
+                torch.full_like(trajectory_rewards, float('nan')),
+            )
         elif rewards_tensor.dim() == 1:
             trajectory_rewards = rewards_tensor.float()
         else:
@@ -364,6 +402,8 @@ class GRPOTrainer(BaseTrainer):
         3. 保留 Token-level 细粒度优势分布，彻底解决 PRM 奖励被粗暴求和退化为标量 ORM 的缺陷。
         """
         batch_size, seq_len = rewards_tensor.shape
+        if seq_len == 0:
+            return torch.zeros_like(rewards_tensor)
         group_size = self.grpo_config.group_size
         device = rewards_tensor.device
 
@@ -382,15 +422,28 @@ class GRPOTrainer(BaseTrainer):
             running_r2g = torch.where(is_act, masked_rewards[:, t] + gamma * running_r2g, running_r2g)
             causal_r2g[:, t] = running_r2g
 
+        # 若单条轨迹中任意有效 Action Token 存在 NaN 奖励，则整条轨迹标记为 NaN，
+        # 避免反向累积仅屏蔽 NaN 之前的时间步而残留后半段污染同组基线
+        seq_has_nan = (torch.isnan(rewards_tensor) & loss_mask).any(dim=-1, keepdim=True)
+        if seq_has_nan.any():
+            causal_r2g = torch.where(seq_has_nan, torch.full_like(causal_r2g, float('nan')), causal_r2g)
+
         # 2. 组内归一化：基于未清零的因果未来回报计算组相对优势
         causal_r2g_by_group = causal_r2g.view(-1, group_size, seq_len)
         is_not_nan = ~torch.isnan(causal_r2g_by_group)
         valid_mask_by_group = loss_mask.view(-1, group_size, seq_len) & is_not_nan
 
-        # 先基于原始 causal_r2g 过滤 NaN，避免被提前替换为 0.0 混入组基线；
-        # 已提前终止的短序列尾部 causal_r2g 自然为 0.0，未终止的环境反馈段则保留真实未来回报。
+        # 先基于原始 causal_r2g 过滤 NaN，同时仅将尚未终止的轨迹区间 [0, last_valid_idx] 纳入组基线，
+        # 避免已提前结束的短序列尾部 0.0 混入后续时间步基线，导致长序列获得虚假正优势 (Length Hacking)。
         has_any_valid = valid_mask_by_group.any(dim=-1, keepdim=True)
-        baseline_mask = is_not_nan & has_any_valid
+        seq_pos = torch.arange(seq_len, device=device).view(1, 1, seq_len)
+        last_valid_idx = torch.where(
+            valid_mask_by_group,
+            seq_pos,
+            torch.full_like(seq_pos, -1),
+        ).max(dim=-1, keepdim=True).values
+        active_span = seq_pos <= last_valid_idx
+        baseline_mask = is_not_nan & has_any_valid & active_span
         valid_counts = baseline_mask.float().sum(dim=1, keepdim=True)
 
         safe_r2g = torch.where(baseline_mask, causal_r2g_by_group, torch.zeros_like(causal_r2g_by_group))
@@ -407,15 +460,30 @@ class GRPOTrainer(BaseTrainer):
         if scale_rewards is None:
             scale_rewards = (self.grpo_config.loss_type != "dr_grpo")
 
+        # 当组内仅剩唯一最长序列活跃（valid_counts == 1）时，回退复用同组最后一个满足 valid_counts >= 2
+        # 的时间步基线，避免最长序列尾段梯度全部归零，同时继续防止短序列尾部 0.0 混入基线引发 Length Hacking
+        has_multi = valid_counts >= 2
+        last_multi_idx = torch.where(
+            has_multi, seq_pos, torch.full_like(seq_pos, -1)
+        ).max(dim=-1, keepdim=True).values
+        has_fallback = last_multi_idx >= 0
+        fb_idx = last_multi_idx.clamp(min=0).expand_as(group_means)
+        fb_means = group_means.gather(dim=-1, index=fb_idx)
+        fb_stds = group_stds.gather(dim=-1, index=fb_idx)
+
+        eff_means = torch.where(has_multi, group_means, fb_means)
+        eff_stds = torch.where(has_multi, group_stds, fb_stds)
+        eff_valid = (has_multi | ((valid_counts == 1) & has_fallback)) & valid_mask_by_group
+
         if scale_rewards:
             # 仅对当前有效生成 Token 计算非零优势
-            is_valid = (valid_counts >= 2) & (group_stds > 1e-6) & valid_mask_by_group
-            norm_adv = (safe_r2g - group_means) / (group_stds + 1e-8)
+            is_valid = eff_valid & (eff_stds > 1e-6)
+            norm_adv = (safe_r2g - eff_means) / (eff_stds + 1e-8)
             advantages = torch.where(is_valid, norm_adv, torch.zeros_like(safe_r2g))
         else:
             advantages = torch.where(
-                (valid_counts >= 2) & valid_mask_by_group,
-                safe_r2g - group_means,
+                eff_valid,
+                safe_r2g - eff_means,
                 torch.zeros_like(safe_r2g)
             )
 
@@ -429,16 +497,22 @@ class GRPOTrainer(BaseTrainer):
         gt_answer_ids = [item["answer"] for item in batch_data]
         group_size = self.grpo_config.group_size
 
-        pad_token_id = TrainerTools().tokenizer.pad
+        pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
         device = TrainerTools().parallel.device
 
         padded_prompt_ids = left_pad_sequence(prompt_ids, padding_value=pad_token_id)
         padded_prompt_ids = padded_prompt_ids.to(device)
         prompt_len = padded_prompt_ids.shape[1]
 
+        prompt_lens = torch.tensor([len(p) for p in prompt_ids], dtype=torch.long, device=device)
+        prompt_masks = (
+            torch.arange(prompt_len, device=device).unsqueeze(0)
+            >= (prompt_len - prompt_lens.unsqueeze(1))
+        )
+
         # [batch*group_size, max_prompt_len]
         padded_prompt_ids = padded_prompt_ids.repeat_interleave(group_size, 0)
-        prompt_masks = build_left_pad_attention_mask(padded_prompt_ids, pad_token_id).bool()
+        prompt_masks = prompt_masks.repeat_interleave(group_size, 0)
         max_new_tokens = max(1, self.grpo_config.generate_config.max_new_tokens)
 
         external_gen_mask = None
@@ -472,6 +546,10 @@ class GRPOTrainer(BaseTrainer):
                 if max_comp_len == 0:
                     max_comp_len = 1
 
+                truncated_indices = [
+                    idx for idx, comp in enumerate(completion_ids_list)
+                    if len(comp) > max_new_tokens
+                ]
                 if max_comp_len > max_new_tokens:
                     if TrainerTools().parallel.is_main_process:
                         Logger.std_log(
@@ -479,15 +557,20 @@ class GRPOTrainer(BaseTrainer):
                             f"exceeding max_new_tokens ({max_new_tokens}). Completions will be truncated, "
                             f"and terminal status will be invalidated for truncated sequences."
                         )
-                    if dones_list is not None:
-                        for idx, comp in enumerate(completion_ids_list):
-                            if len(comp) > max_new_tokens:
-                                dones_list[idx] = False
+                    if dones_list is not None and truncated_indices:
+                        dones_list = list(dones_list)
+                        for idx in truncated_indices:
+                            dones_list[idx] = False
 
                 max_comp_len = min(max_comp_len, max_new_tokens)
 
                 comp_lens = []
                 for idx, comp in enumerate(completion_ids_list):
+                    if gen_masks_list is not None and idx < len(gen_masks_list):
+                        assert len(gen_masks_list[idx]) == len(comp), (
+                            f"Sample {idx}: len(generation_masks) ({len(gen_masks_list[idx])}) "
+                            f"!= len(completions) ({len(comp)})"
+                        )
                     comp = comp[:max_comp_len]
                     comp_lens.append(len(comp))
                     pad_len = max_comp_len - len(comp)
@@ -495,16 +578,44 @@ class GRPOTrainer(BaseTrainer):
 
                     if gen_masks_list is not None and idx < len(gen_masks_list):
                         g_mask = gen_masks_list[idx][:max_comp_len]
-                        padded_gen_masks.append(g_mask + [False] * pad_len)
+                        mask_pad_len = max_comp_len - len(g_mask)
+                        padded_gen_masks.append(g_mask + [False] * mask_pad_len)
 
                 completion_ids = torch.tensor(padded_completions, dtype=torch.long, device=device)
                 comp_lens_tensor = torch.tensor(comp_lens, dtype=torch.long, device=device)
                 if padded_gen_masks:
                     external_gen_mask = torch.tensor(padded_gen_masks, dtype=torch.bool, device=device)
 
+                if dones_list is None:
+                    eos_id = TrainerTools().tokenizer.end
+                    if eos_id is None or completion_ids.size(1) == 0:
+                        dones_list = [False] * completion_ids.size(0)
+                    else:
+                        valid_pos = torch.arange(completion_ids.size(1), device=device).unsqueeze(0) < comp_lens_tensor.unsqueeze(1)
+                        if external_gen_mask is not None:
+                            action_pos = valid_pos & external_gen_mask
+                            seq_idx = torch.arange(completion_ids.size(1), device=device).unsqueeze(0)
+                            last_act_idx = torch.where(action_pos, seq_idx, torch.tensor(-1, device=device)).max(dim=1).values
+                            has_act = last_act_idx >= 0
+                            b_idx = torch.arange(completion_ids.size(0), device=device)
+                            last_act_tok = torch.where(
+                                has_act,
+                                completion_ids[b_idx, last_act_idx.clamp(min=0)],
+                                torch.tensor(pad_token_id, device=device),
+                            )
+                            dones_tensor = (last_act_tok == eos_id) & has_act
+                        else:
+                            dones_tensor = torch.any((completion_ids == eos_id) & valid_pos, dim=1)
+                        dones_list = dones_tensor.cpu().tolist()
+                    if truncated_indices:
+                        dones_list = list(dones_list)
+                        for idx in truncated_indices:
+                            dones_list[idx] = False
+
                 TrainerTools().parallel.wait('rollout')
             else:
                 with unwrap_model_for_generation(self.train_model) as unwrapped_model:
+                    orig_training = unwrapped_model.training
                     unwrapped_model.eval()
                     try:
                         gen_chunk_size = self.grpo_config.generate_config.chunked_generate_size
@@ -563,14 +674,18 @@ class GRPOTrainer(BaseTrainer):
                             for comp in chunk_completions
                         ]
                         completion_ids = torch.cat(padded_comps, dim=0)
-                        if is_empty_completion:
+                        eos_id = TrainerTools().tokenizer.end
+                        if is_empty_completion or eos_id is None:
                             dones_list = [False] * completion_ids.size(0)
                         else:
-                            dones_list = torch.any(completion_ids == TrainerTools().tokenizer.end, dim=1).cpu().tolist()
+                            dones_list = torch.any(completion_ids == eos_id, dim=1).cpu().tolist()
 
                         TrainerTools().parallel.wait('rollout')
                     finally:
-                        unwrapped_model.train()
+                        if orig_training:
+                            unwrapped_model.train()
+                        else:
+                            unwrapped_model.eval()
 
         return {
             'prompt_ids': prompt_ids,
@@ -600,10 +715,9 @@ class GRPOTrainer(BaseTrainer):
         padded_gen_masks = sample_data['padded_gen_masks']
         max_new_tokens = sample_data['max_new_tokens']
 
-        pad_token_id = TrainerTools().tokenizer.pad
-        device = TrainerTools().parallel.device
-
         eos_token_id = TrainerTools().tokenizer.end
+        pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (eos_token_id if eos_token_id is not None else 0)
+        device = TrainerTools().parallel.device
         comp_lens = sample_data.get('comp_lens', None)
         if external_gen_mask is not None:
             # 多轮 Agent 模式：按真实轨迹长度构造连续掩码，兼容 pad_token_id == eos_token_id
@@ -680,12 +794,23 @@ class GRPOTrainer(BaseTrainer):
             **extra_reward_kwargs
         )
         if isinstance(raw_rewards, torch.Tensor):
-            rewards_tensor = raw_rewards.to(dtype=torch.float32, device=TrainerTools().parallel.device)
+            rewards_tensor = raw_rewards.to(dtype=torch.float32, device=TrainerTools().parallel.device).clone()
         else:
             rewards_tensor = torch.tensor(
                 raw_rewards,
                 dtype=torch.float32,
                 device=TrainerTools().parallel.device
+            )
+        # 将意外的 ±inf 标记为 NaN（由后续 nanmean 过滤），避免污染同组其他样本的均值与标准差
+        rewards_tensor = torch.where(
+            torch.isinf(rewards_tensor),
+            torch.full_like(rewards_tensor, float('nan')),
+            rewards_tensor
+        )
+
+        if rewards_tensor.dim() == 2:
+            assert rewards_tensor.shape == completion_ids.shape, (
+                f"2D dense reward shape {rewards_tensor.shape} must match completion_ids shape {completion_ids.shape}"
             )
 
         # 计算每个样本在模型生成区域（action tokens）的最后一个有效 Token 位置与结束符判断
@@ -699,7 +824,9 @@ class GRPOTrainer(BaseTrainer):
         valid_indices_mask = last_token_indices >= 0
         batch_range = torch.arange(completion_ids.size(0), device=device)
 
-        if external_gen_mask is not None:
+        if eos_token_id is None:
+            has_eos = torch.zeros(completion_ids.size(0), dtype=torch.bool, device=device)
+        elif external_gen_mask is not None:
             # 多轮 Agent 模式：以模型最后一个有效 action token 是否为 eos_token_id 判定是否正常结束
             last_action_tokens = torch.where(
                 valid_indices_mask,
@@ -711,7 +838,7 @@ class GRPOTrainer(BaseTrainer):
             # 单轮模式：仅在有效 loss_mask 范围内判定是否包含 eos_token_id
             has_eos = torch.any((completion_ids == eos_token_id) & loss_mask, dim=1)
 
-        if self.grpo_config.missing_eos_penalty is not None:
+        if self.grpo_config.missing_eos_penalty is not None and eos_token_id is not None:
             penalty = self.grpo_config.missing_eos_penalty
             if rewards_tensor.dim() == 2:
                 missing_eos_mask = (~has_eos) & valid_indices_mask
@@ -746,14 +873,18 @@ class GRPOTrainer(BaseTrainer):
                     context_desc="GRPO"
                 )
                 masked_rewards = torch.where(loss_mask, rewards_tensor.float(), torch.zeros_like(rewards_tensor, dtype=torch.float32))
-                rewards = masked_rewards.sum(dim=-1)
+                rewards = torch.where(
+                    loss_mask.any(dim=-1),
+                    masked_rewards.sum(dim=-1),
+                    torch.full((masked_rewards.size(0),), float('nan'), device=masked_rewards.device, dtype=torch.float32),
+                )
 
                 if self.grpo_config.multi_turn_advantage_mode == 'sequence':
                     # 针对多轮交互 Agent 的轨迹级整体评估
                     # 每个候选样本在整条多轮轨迹结束时给出一个全局评分 R_i，同 Prompt 组内对齐计算标准化优势，
                     # 属于该样本的所有有效 Action Token 共享这一全局标量优势，彻底消除跨轮时序量纲失配与幸存者偏差
                     advantages = self._compute_multi_turn_advantages(
-                        rewards_tensor=rewards,
+                        rewards_tensor=rewards_tensor,
                         loss_mask=loss_mask,
                         gamma=self.grpo_config.gamma
                     )
@@ -768,9 +899,18 @@ class GRPOTrainer(BaseTrainer):
             assert rewards_tensor.shape == completion_ids.shape, (
                 f"2D dense reward shape {rewards_tensor.shape} must match completion_ids shape {completion_ids.shape}"
             )
-            dense_rewards = rewards_tensor
+            # 自动检查并折叠非 Action 位置（如 EOS 后的 Padding）的奖励至紧邻的前序 Action 最后一个 Token
+            dense_rewards = fold_rewards_to_preceding_action(
+                rewards_tensor,
+                loss_mask,
+                context_desc="GRPO"
+            )
             masked_rewards = torch.where(loss_mask, dense_rewards.float(), torch.zeros_like(dense_rewards, dtype=torch.float32))
-            rewards = masked_rewards.sum(dim=-1)
+            rewards = torch.where(
+                loss_mask.any(dim=-1),
+                masked_rewards.sum(dim=-1),
+                torch.full((masked_rewards.size(0),), float('nan'), device=masked_rewards.device, dtype=torch.float32),
+            )
 
             advantages = self._compute_token_level_prm_advantages(
                 rewards_tensor=dense_rewards,
@@ -1012,11 +1152,6 @@ class GRPOTrainer(BaseTrainer):
         global_steps_since_last_save = 0
         global_steps_since_last_eval = 0
 
-        micro_batches_per_epoch = math.ceil((self.train_config.batch_size * self.grpo_config.group_size) / self.grpo_config.grpo_batch_size)
-        updates_per_epoch = math.ceil(micro_batches_per_epoch / self.gradient_accumulation_steps)
-        updates_per_rollout = self.grpo_config.grpo_epochs * updates_per_epoch
-        global_steps_per_rollout = max(1, updates_per_rollout)
-
         for epoch in range(self.resume_epoch, self.train_config.n_epochs):
             self.train_model.train()
             file_count = len(self.train_config.file_dataset)
@@ -1066,6 +1201,7 @@ class GRPOTrainer(BaseTrainer):
                         sample_data = self._sample_rollout_completions(batch_data)
                         # 评估数据 (阶段二：计算 LogProbs 与 奖励优势)
                         rollout_data = self._evaluate_rollout_data(sample_data)
+                        del sample_data
                     except Exception as e:
                         self._on_exception(e, epoch, batch)
                     # end generate
@@ -1074,9 +1210,11 @@ class GRPOTrainer(BaseTrainer):
                         if TrainerTools().parallel.is_main_process:
                             Logger.std_log(f'[GRPO] Training on rollouts for batch {batch + 1}/{batch_count_per_file}...')
 
+                        steps_before = self.lr_scheduler.cur_steps
                         grpo_stats = self._grpo_learning_phase(rollout_data)
-                        global_steps_since_last_save += global_steps_per_rollout
-                        global_steps_since_last_eval += global_steps_per_rollout
+                        actual_updates = max(0, self.lr_scheduler.cur_steps - steps_before)
+                        global_steps_since_last_save += actual_updates
+                        global_steps_since_last_eval += actual_updates
 
                         stats_tensor = torch.tensor([
                             grpo_stats['loss'],
@@ -1089,12 +1227,9 @@ class GRPOTrainer(BaseTrainer):
                             grpo_stats['completion_len']
                         ], device=TrainerTools().parallel.device)
 
-                        if TrainerTools().parallel.parallel_train:
-                            if TrainerTools().parallel.device_type == 'mlu':
-                                dist.all_reduce(stats_tensor, op=dist.ReduceOp.SUM)
-                                stats_tensor.div_(TrainerTools().parallel.world_size)
-                            else:
-                                dist.all_reduce(stats_tensor, dist.ReduceOp.AVG)
+                        if TrainerTools().parallel.parallel_train and dist.is_available() and dist.is_initialized():
+                            dist.all_reduce(stats_tensor, op=dist.ReduceOp.SUM)
+                            stats_tensor.div_(TrainerTools().parallel.world_size)
 
                         self._log(
                             keys={
@@ -1115,19 +1250,33 @@ class GRPOTrainer(BaseTrainer):
                         )
 
                         if 0 < self.train_config.save_interval <= global_steps_since_last_save:
-                            save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
-                            save_steps(
-                                epoch=epoch,
-                                file_idx=file_idx,
-                                batch_idx=batch + 1,
-                                lr_scheduler=self.lr_scheduler,
-                                dataloader_rng_state=dataloader_rng_state
-                            )
+                            next_batch_idx = batch + 1
+                            is_epoch_last_batch = (next_batch_idx >= batch_count_per_file) and (file_idx + 1 >= file_count)
+                            if not is_epoch_last_batch:
+                                save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
+                                if next_batch_idx >= batch_count_per_file:
+                                    save_steps(
+                                        epoch=epoch,
+                                        file_idx=file_idx + 1,
+                                        batch_idx=0,
+                                        lr_scheduler=self.lr_scheduler,
+                                        dataloader_rng_state=None
+                                    )
+                                else:
+                                    save_steps(
+                                        epoch=epoch,
+                                        file_idx=file_idx,
+                                        batch_idx=next_batch_idx,
+                                        lr_scheduler=self.lr_scheduler,
+                                        dataloader_rng_state=dataloader_rng_state
+                                    )
                             global_steps_since_last_save %= self.train_config.save_interval
 
                         if 0 < self.train_config.eval_interval <= global_steps_since_last_eval:
                             self._on_batch_end(tag=f'epoch:{epoch}/batch:{batch}')
                             global_steps_since_last_eval %= self.train_config.eval_interval
+
+                        del rollout_data
                     except Exception as e:
                         self._on_exception(e, epoch, batch)
 
@@ -1141,7 +1290,6 @@ class GRPOTrainer(BaseTrainer):
                     del dataset
                     del data_iterator
                     del dataloader_rng_state
-                    del rollout_data
                     del batch_data
                 except UnboundLocalError: ...
 
@@ -1164,7 +1312,13 @@ class GRPOTrainer(BaseTrainer):
                 lr_scheduler=self.lr_scheduler
             )
 
+            global_steps_since_last_save = 0
+            global_steps_since_last_eval = 0
+
             TrainerTools().parallel.on_epoch_end(epoch)
-            self._on_epoch_end(tag=f'epoch:{epoch}')
+            try:
+                self._on_epoch_end(tag=f'epoch:{epoch}')
+            except Exception as e:
+                self._on_exception(e, epoch, -1)
 
         TrainerTools().parallel.destroy()

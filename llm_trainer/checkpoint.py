@@ -1,5 +1,6 @@
 import os
 import random
+from contextlib import contextmanager
 from typing import Any, Optional, Union
 
 import numpy as np
@@ -78,6 +79,16 @@ def restore_rng_state_dict(state: Optional[dict]):
         except Exception: ...
 
 
+@contextmanager
+def preserve_rng_state():
+    """临时保存并在退出时恢复全局 RNG 状态，防止初始化 ref_model / frozen policy_model 污染训练或续训 RNG。"""
+    rng_state = get_rng_state_dict()
+    try:
+        yield
+    finally:
+        restore_rng_state_dict(rng_state)
+
+
 def save_checkpoint(
         model: nn.Module,
         optimizer: Optional[Optimizer] = None,
@@ -110,10 +121,11 @@ def save_checkpoint(
             if extra_module:
                 ckpt.update({'extra_module_state_dict': extra_module.state_dict()})
 
-            if scaler is not None:
+            if scaler is not None and scaler.is_enabled():
                 ckpt.update({'scaler_state_dict': scaler.state_dict()})
 
             _atomic_torch_save(ckpt, model_path)
+        TrainerTools().parallel.wait('save checkpoint')
 
 
 def load_checkpoint(
@@ -138,7 +150,9 @@ def load_checkpoint(
         model_path = os.path.join(ckpt_dir, _DEFAULT_MODEL_NAME)
 
         if os.path.exists(model_path):
-            state_dict = torch.load(model_path, weights_only=True, map_location=device)
+            # 始终先加载到 CPU，避免将 AdamW 的 0 维 CPU step 张量错映射到 CUDA 引发断言崩溃，
+            # 同时避免模型已驻留 GPU 时显存峰值翻倍
+            state_dict = torch.load(model_path, weights_only=True, map_location="cpu")
             model.load_state_dict(state_dict['model_state_dict'])
 
             if not load_module_only:
@@ -148,7 +162,7 @@ def load_checkpoint(
                 if extra_module and 'extra_module_state_dict' in state_dict:
                     extra_module.load_state_dict(state_dict['extra_module_state_dict'])
 
-                if scaler is not None and 'scaler_state_dict' in state_dict:
+                if scaler is not None and state_dict.get('scaler_state_dict'):
                     scaler.load_state_dict(state_dict['scaler_state_dict'])
 
                 if 'rng_state' in state_dict:
@@ -204,19 +218,21 @@ def load_steps(checkpoint_path: Optional[str] = None) -> Optional[dict]:
         steps_checkpoint_path = os.path.join(ckpt_dir, _DEFAULT_STEPS_NAME)
 
         if os.path.exists(steps_checkpoint_path):
-            steps_dict = torch.load(steps_checkpoint_path, weights_only=True)
+            steps_dict = torch.load(steps_checkpoint_path, map_location="cpu", weights_only=True)
 
-    if TrainerTools().parallel.world_size > 1:
+    if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
         object_list = [steps_dict]
         dist.broadcast_object_list(object_list, src=0)
         steps_dict = object_list[0]
         TrainerTools().parallel.wait('broadcast steps_dict')
 
-    # 每个 rank 提取属于自己的 rng_state，避免非主卡被 Rank 0 的随机状态覆盖
+    # 每个 rank 提取属于自己的 rng_state，避免非主卡或扩容新增卡被 Rank 0 的随机状态覆盖
     if steps_dict is not None and 'all_rng_states' in steps_dict:
         all_rng_states = steps_dict.pop('all_rng_states')
         if isinstance(all_rng_states, list) and TrainerTools().parallel.global_rank < len(all_rng_states):
             steps_dict['rng_state'] = all_rng_states[TrainerTools().parallel.global_rank]
+        else:
+            steps_dict['rng_state'] = None
 
     return steps_dict
 

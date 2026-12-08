@@ -33,9 +33,17 @@ class TrainerTools:
             TrainerTools._first_init = True
 
     def _new_parallel(self):
-        parallel_type = os.environ.get('PARALLEL_TYPE')
+        parallel_type = os.environ.get('PARALLEL_TYPE', '').strip().lower()
         if parallel_type not in _PARALLEL_TYPES:
-            is_distributed = any(k in os.environ for k in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
+            is_distributed = any(
+                k in os.environ for k in (
+                    'RANK', 'LOCAL_RANK', 'WORLD_SIZE',
+                    'OMPI_COMM_WORLD_RANK', 'OMPI_COMM_WORLD_LOCAL_RANK', 'OMPI_COMM_WORLD_SIZE',
+                    'SLURM_PROCID', 'SLURM_LOCALID', 'SLURM_NTASKS',
+                    'PMI_RANK', 'PMI_LOCAL_RANK', 'PMI_SIZE',
+                    'PMIX_RANK', 'PMIX_LOCAL_RANK', 'PMIX_SIZE',
+                )
+            )
             try:
                 import deepspeed
                 has_ds = True
@@ -80,22 +88,23 @@ def estimate_data_size(
     file_sizes = []
     files_count = len(file_dataset)
 
-    if type == 'sft':
+    stage_type = type.lower() if isinstance(type, str) else ''
+    if stage_type == 'sft':
         from .dataset import SFTDataset
         for idx in range(files_count):
             dataset = SFTDataset(file_dataset[idx], block_size)
             file_sizes.append(len(dataset))
-    elif type == 'dpo':
+    elif stage_type == 'dpo':
         from .dataset import DPODataset
         for idx in range(files_count):
             dataset = DPODataset(file_dataset[idx], block_size)
             file_sizes.append(len(dataset))
-    elif type == 'grpo' or type == 'ppo':
+    elif stage_type in ('grpo', 'gspo', 'ppo', 'ppo_value_warmup'):
         from .dataset import RLDataset
         for idx in range(files_count):
             dataset = RLDataset(file_dataset[idx])
             file_sizes.append(len(dataset))
-    else:
+    elif stage_type in ('pretrain', 'midtrain'):
         from .dataset import PretrainDataset
         for idx in range(files_count):
             dataset = PretrainDataset(
@@ -104,6 +113,11 @@ def estimate_data_size(
                 max(1, block_size - 1)
             )
             file_sizes.append(len(dataset))
+    else:
+        raise ValueError(
+            f"Unsupported dataset type: '{type}'. "
+            "Expected one of ('pretrain', 'midtrain', 'sft', 'dpo', 'ppo', 'ppo_value_warmup', 'grpo', 'gspo')."
+        )
 
     if return_per_file:
         return file_sizes
@@ -151,6 +165,11 @@ def compute_lr_scheduler_steps(
         warmup_rate: float,
         **kwargs
 ):
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be > 0, got {batch_size}")
+    if gradient_accumulation_steps <= 0:
+        raise ValueError(f"gradient_accumulation_steps must be > 0, got {gradient_accumulation_steps}")
+
     world_size = TrainerTools().parallel.world_size
     batch_per_step_all_gpus = batch_size * world_size
 
@@ -164,16 +183,19 @@ def compute_lr_scheduler_steps(
         file_sizes = [all_data_size]
 
     batches_per_file = [size // batch_per_step_all_gpus for size in file_sizes]
+    stage = train_stage.lower() if isinstance(train_stage, str) else ''
 
-    if train_stage in ['pretrain', 'midtrain', 'sft', 'dpo']:
+    if stage in ('pretrain', 'midtrain', 'sft', 'dpo'):
         steps_per_epoch = sum(
             math.ceil(batches / gradient_accumulation_steps)
             for batches in batches_per_file
         )
         train_batch_per_world = epochs * steps_per_epoch
-    elif train_stage == 'ppo':
+    elif stage in ('ppo', 'ppo_value_warmup'):
         ppo_epochs = kwargs.get('ppo_epochs', 1)
         ppo_batch_size = kwargs.get('ppo_batch_size', 1)
+        if ppo_batch_size <= 0:
+            raise ValueError(f"ppo_batch_size must be > 0, got {ppo_batch_size}")
 
         micro_batches_per_ppo_epoch = math.ceil(batch_size / ppo_batch_size)
         updates_per_ppo_epoch = math.ceil(micro_batches_per_ppo_epoch / gradient_accumulation_steps)
@@ -181,10 +203,12 @@ def compute_lr_scheduler_steps(
 
         dataloader_batches_per_gpu = epochs * sum(batches_per_file)
         train_batch_per_world = dataloader_batches_per_gpu * updates_per_dataloader_batch
-    elif train_stage == 'grpo':
+    elif stage in ('grpo', 'gspo'):
         grpo_epochs = kwargs.get('grpo_epochs', 1)
         group_size = kwargs.get('group_size', 1)
         grpo_batch_size = kwargs.get('grpo_batch_size', 1)
+        if grpo_batch_size <= 0:
+            raise ValueError(f"grpo_batch_size must be > 0, got {grpo_batch_size}")
 
         micro_batches_per_grpo_epoch = math.ceil((batch_size * group_size) / grpo_batch_size)
         updates_per_grpo_epoch = math.ceil(micro_batches_per_grpo_epoch / gradient_accumulation_steps)
@@ -199,14 +223,14 @@ def compute_lr_scheduler_steps(
         )
         train_batch_per_world = epochs * steps_per_epoch
 
-    train_batch_per_world = math.ceil(train_batch_per_world)
-    warmup_iters = int(warmup_rate * train_batch_per_world)
+    train_batch_per_world = max(0, math.ceil(train_batch_per_world))
+    warmup_iters = max(0, int(warmup_rate * train_batch_per_world))
 
     max_warmup_iters = kwargs.get('max_warmup_iters', -1)
     if max_warmup_iters > -1:
         warmup_iters = min(warmup_iters, max_warmup_iters)
 
-    cosine_annealing_batches = math.ceil(train_batch_per_world - warmup_iters)
+    cosine_annealing_batches = max(0, math.ceil(train_batch_per_world - warmup_iters))
 
     return warmup_iters, cosine_annealing_batches
 
@@ -225,11 +249,16 @@ def save_ds_weights_to_safetensors(input_path: str, output_path: str, dtype: Opt
             target_dtype = torch.bfloat16
         elif dtype_str in ['fp32', 'float32']:
             target_dtype = torch.float32
+        else:
+            raise ValueError(f"Unsupported dtype: '{dtype}'. Expected one of fp16/float16, bf16/bfloat16, fp32/float32.")
 
     state_dict = get_fp32_state_dict_from_zero_checkpoint(input_path)
 
     if target_dtype is not None:
-        clean_dict = {k: v.to(target_dtype).clone().contiguous() for k, v in state_dict.items()}
+        clean_dict = {
+            k: (v.to(target_dtype) if v.is_floating_point() else v).clone().contiguous()
+            for k, v in state_dict.items()
+        }
     else:
         clean_dict = {k: v.clone().contiguous() for k, v in state_dict.items()}
 
@@ -249,6 +278,8 @@ def save_pt_weights_to_safetensors(input_path: str, output_path: str, dtype: Opt
             target_dtype = torch.bfloat16
         elif dtype_str in ['fp32', 'float32']:
             target_dtype = torch.float32
+        else:
+            raise ValueError(f"Unsupported dtype: '{dtype}'. Expected one of fp16/float16, bf16/bfloat16, fp32/float32.")
 
     state_dict = torch.load(input_path, map_location="cpu", weights_only=True)
 
@@ -256,8 +287,16 @@ def save_pt_weights_to_safetensors(input_path: str, output_path: str, dtype: Opt
         state_dict = state_dict["model_state_dict"]
 
     if target_dtype is not None:
-        clean_dict = {k: v.to(target_dtype).clone().contiguous() for k, v in state_dict.items()}
+        clean_dict = {
+            k: (v.to(target_dtype) if v.is_floating_point() else v).clone().contiguous()
+            for k, v in state_dict.items()
+            if isinstance(v, torch.Tensor)
+        }
     else:
-        clean_dict = {k: v.clone().contiguous() for k, v in state_dict.items()}
+        clean_dict = {
+            k: v.clone().contiguous()
+            for k, v in state_dict.items()
+            if isinstance(v, torch.Tensor)
+        }
 
     save_file(clean_dict, output_path)

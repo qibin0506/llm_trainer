@@ -9,8 +9,14 @@ import torch.distributed as dist
 
 def _get_compute_dtype(hidden: torch.Tensor) -> torch.dtype:
     device_type = hidden.device.type
-    if torch.is_autocast_enabled(device_type):
-        return torch.get_autocast_dtype(device_type)
+    try:
+        if torch.is_autocast_enabled(device_type):
+            return torch.get_autocast_dtype(device_type)
+    except TypeError:
+        if device_type == 'cuda' and torch.is_autocast_enabled():
+            return torch.get_autocast_gpu_dtype()
+        if device_type == 'cpu' and torch.is_autocast_cpu_enabled():
+            return torch.get_autocast_cpu_dtype()
     return hidden.dtype
 
 
@@ -21,7 +27,16 @@ def _get_global_valid_token_denom(local_n_valid: torch.Tensor) -> torch.Tensor:
     denom = local_n_valid.to(dtype=torch.float32)
     if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
         global_n_valid = denom.clone()
-        dist.all_reduce(global_n_valid, op=dist.ReduceOp.SUM)
+        if global_n_valid.device.type == "cpu" and dist.get_backend() in ("nccl", "hccl", "cncl"):
+            from .tools import TrainerTools
+            if TrainerTools().parallel.device_type != "cpu":
+                global_n_valid_dev = global_n_valid.to(TrainerTools().parallel.device)
+                dist.all_reduce(global_n_valid_dev, op=dist.ReduceOp.SUM)
+                global_n_valid = global_n_valid_dev.to(global_n_valid.device)
+            else:
+                dist.all_reduce(global_n_valid, op=dist.ReduceOp.SUM)
+        else:
+            dist.all_reduce(global_n_valid, op=dist.ReduceOp.SUM)
         return global_n_valid.clamp(min=1.0) / float(dist.get_world_size())
     return denom.clamp(min=1.0)
 
@@ -68,6 +83,10 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
             kd_coef: float,
             loss_denom: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
+        if not (0.0 <= kd_coef <= 1.0):
+            raise ValueError(f"kd_coef must be in [0.0, 1.0], got {kd_coef}")
         ctx.set_materialize_grads(False)
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
@@ -189,6 +208,7 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
                 h_c = hidden_flat[start:end].to(compute_dtype)
                 lbl_c = labels_flat[start:end]
                 valid_c = (lbl_c != ignore_index) & (lbl_c >= 0) & (lbl_c < vocab_size)
+                valid_col = valid_c.unsqueeze(-1)
                 safe_lbl_c = lbl_c.clamp(min=0, max=vocab_size - 1)
                 scale_c = torch.where(valid_c, base_scale, torch.zeros_like(base_scale)).unsqueeze(-1)
 
@@ -222,6 +242,7 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
                         src=torch.full((safe_lbl_c.shape[0], 1), -1.0, dtype=d_logits.dtype, device=d_logits.device),
                     )
 
+                d_logits = torch.where(valid_col, d_logits, torch.zeros_like(d_logits))
                 d_logits.mul_(scale_c)
                 if needs_b_grad:
                     grad_bias.add_(d_logits.sum(dim=0))
@@ -230,10 +251,10 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
                 if needs_h_grad:
                     _addmm_fp32(grad_hidden_flat[start:end], d_logits_c, w_compute)
                 if needs_w_grad:
-                    _addmm_fp32(grad_weight, d_logits_c.t(), h_c)
+                    h_c_safe = torch.where(valid_col, h_c, torch.zeros_like(h_c))
+                    _addmm_fp32(grad_weight, d_logits_c.t(), h_c_safe)
 
-        if hasattr(ctx, "teacher_logits_cpu"):
-            del ctx.teacher_logits_cpu
+        # 保留 ctx 生命周期由 PyTorch autograd 自动回收，兼容 retain_graph=True
 
         return (
             grad_hidden.to(hidden_dtype) if grad_hidden is not None else None,
@@ -262,6 +283,8 @@ class ChunkedLogProbFunction(torch.autograd.Function):
             temperature: float = 1.0,
             vocab_chunk_size: Optional[int] = None,
     ) -> torch.Tensor:
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
         ctx.set_materialize_grads(False)
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
@@ -431,9 +454,11 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                     if needs_h_grad:
                         _addmm_fp32(grad_hidden_flat[start:end], d_logits_c, w_compute_full)
                     if needs_w_grad:
-                        _addmm_fp32(grad_weight, d_logits_c.t(), h_c)
+                        h_c_safe = torch.where(eff_valid_col, h_c, torch.zeros_like(h_c))
+                        _addmm_fp32(grad_weight, d_logits_c.t(), h_c_safe)
                 else:
                     grad_h_accum = grad_hidden_flat[start:end] if needs_h_grad else None
+                    h_c_safe = torch.where(eff_valid_col, h_c, torch.zeros_like(h_c)) if needs_w_grad else None
 
                     for v_start in range(0, vocab_size, v_chunk_size):
                         v_end = min(v_start + v_chunk_size, vocab_size)
@@ -462,7 +487,7 @@ class ChunkedLogProbFunction(torch.autograd.Function):
                         if needs_h_grad:
                             _addmm_fp32(grad_h_accum, d_logits_v_c, w_v)
                         if needs_w_grad:
-                            _addmm_fp32(grad_weight[v_start:v_end], d_logits_v_c.t(), h_c)
+                            _addmm_fp32(grad_weight[v_start:v_end], d_logits_v_c.t(), h_c_safe)
 
         return (
             grad_hidden.to(hidden_flat.dtype) if grad_hidden is not None else None,
@@ -480,6 +505,8 @@ class ChunkedLogProb(nn.Module):
             vocab_chunk_size: Optional[int] = None,
     ):
         super().__init__()
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
         self.chunk_size = chunk_size
         self.ignore_index = ignore_index
         self.vocab_chunk_size = vocab_chunk_size
@@ -518,6 +545,8 @@ class ChunkedLMLoss(nn.Module):
             ignore_index: int = -100,
     ):
         super().__init__()
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
         self.chunk_size = chunk_size
         self.ignore_index = ignore_index
 
@@ -552,7 +581,11 @@ class ChunkedLMLoss(nn.Module):
         mask = (shift_labels != self.ignore_index) & (shift_labels >= 0) & (shift_labels < vocab_size)
         hidden_filtered = hidden[mask]
         labels_filtered = shift_labels[mask]
-        teacher_filtered = shift_teacher_logits[mask] if shift_teacher_logits is not None else None
+        teacher_filtered = (
+            shift_teacher_logits[mask.to(shift_teacher_logits.device)]
+            if shift_teacher_logits is not None
+            else None
+        )
 
         total_loss, ce_loss = ChunkedCrossEntropyFunction.apply(
             hidden_filtered,
@@ -588,6 +621,10 @@ class LMLoss(nn.Module):
             labels: torch.Tensor,
             loss_denom: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        if labels.size(-1) == 0:
+            if loss_denom is None:
+                _get_global_valid_token_denom(torch.zeros((), dtype=torch.long, device=logits.device))
+            return logits.reshape(-1)[:0].sum().float()
         shift_labels = F.pad(labels[..., 1:], (0, 1), value=self.ignore_index)
         logits = logits.reshape(-1, logits.shape[-1])
         targets = shift_labels.reshape(-1)
@@ -600,7 +637,7 @@ class LMLoss(nn.Module):
             denom = _get_global_valid_token_denom(valid_mask.sum())
 
         ce_loss_sum = F.cross_entropy(
-            logits,
+            logits.float(),
             safe_targets,
             ignore_index=self.ignore_index,
             reduction="sum",
@@ -625,6 +662,8 @@ class ChunkedKDLossFunction(torch.autograd.Function):
             loss_denom: Optional[torch.Tensor] = None,
             shift_labels: bool = True,
     ) -> torch.Tensor:
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
         ctx.set_materialize_grads(False)
         ctx.ignore_index = ignore_index
         ctx.chunk_size = chunk_size
@@ -735,6 +774,7 @@ class ChunkedKDLossFunction(torch.autograd.Function):
                         end = min(start + chunk_size, seq_len)
                         lbl_c = shift_labels_t[b, start:end]
                         valid_c = (lbl_c != ignore_index) & (lbl_c >= 0) & (lbl_c < vocab_size)
+                        valid_col = valid_c.unsqueeze(-1)
                         scale_c = torch.where(valid_c, base_scale, torch.zeros_like(base_scale)).unsqueeze(-1)
 
                         l_c = shift_logits[b, start:end, :].float()
@@ -749,13 +789,21 @@ class ChunkedKDLossFunction(torch.autograd.Function):
 
                         if grad_shift_l is not None:
                             t_sum = t_probs_eff.sum(dim=-1, keepdim=True)
-                            d_l_c = (p_s_c * t_sum - t_probs_eff) * scale_c
+                            d_l_c = torch.where(
+                                valid_col,
+                                (p_s_c * t_sum - t_probs_eff) * scale_c,
+                                torch.zeros_like(p_s_c),
+                            )
                             grad_shift_l[b, start:end, :].copy_(d_l_c.to(logits.dtype))
 
                         if grad_shift_t is not None:
                             safe_log_p = torch.where(t_probs_c > 0, torch.clamp(log_p_c, min=-100.0), torch.zeros_like(log_p_c))
                             expected_log_p = (t_probs_c * safe_log_p).sum(dim=-1, keepdim=True)
-                            d_t_c = -t_probs_c * (safe_log_p - expected_log_p) * scale_c
+                            d_t_c = torch.where(
+                                valid_col,
+                                -t_probs_c * (safe_log_p - expected_log_p) * scale_c,
+                                torch.zeros_like(t_probs_c),
+                            )
                             grad_shift_t[b, start:end, :].copy_(d_t_c.to(teacher_logits.dtype))
 
         return grad_logits, grad_teacher, None, None, None, None, None
@@ -767,6 +815,8 @@ class KDLoss(nn.Module):
     """
     def __init__(self, ignore_index: int = -100, chunk_size: int = 512, shift_labels: bool = True):
         super().__init__()
+        if chunk_size <= 0:
+            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
         self.ignore_index = ignore_index
         self.chunk_size = chunk_size
         self.shift_labels = shift_labels
@@ -809,6 +859,8 @@ def log1mexp(x: torch.Tensor) -> torch.Tensor:
 
 
 class DPOLoss(nn.Module):
+    _SUPPORTED_LOSS_TYPES = ('dpo', 'ipo', 'orpo', 'simpo')
+
     def __init__(
             self,
             beta: float,
@@ -818,11 +870,18 @@ class DPOLoss(nn.Module):
             simpo_gamma: float = 0.5
     ):
         super().__init__()
+        if loss_type not in self._SUPPORTED_LOSS_TYPES:
+            raise ValueError(
+                f"Unsupported DPO loss_type: '{loss_type}'. "
+                f"Expected one of {self._SUPPORTED_LOSS_TYPES}."
+            )
         self.beta = beta
         self.label_smoothing = label_smoothing
-        self.ipo = ipo
         self.loss_type = loss_type
+        self.ipo = bool(ipo or loss_type == 'ipo') if loss_type in ('dpo', 'ipo') else False
         self.simpo_gamma = simpo_gamma
+        if (self.loss_type in ('simpo', 'ipo') or self.ipo) and self.beta <= 0:
+            raise ValueError(f"DPOLoss with loss_type='{self.loss_type}' (ipo={self.ipo}) requires beta > 0, got {self.beta}")
 
     @staticmethod
     def _masked_mean(
@@ -833,7 +892,8 @@ class DPOLoss(nn.Module):
         if chosen_lengths is not None and reject_lengths is not None:
             valid_pair = (chosen_lengths > 0) & (reject_lengths > 0)
             valid_losses = torch.where(valid_pair, losses, torch.zeros_like(losses))
-            return valid_losses.sum() / valid_pair.float().sum().clamp(min=1.0)
+            denom = _get_global_valid_token_denom(valid_pair.float().sum())
+            return valid_losses.sum() / denom
         return losses.mean()
 
     def forward(
@@ -849,11 +909,32 @@ class DPOLoss(nn.Module):
             ref_chosen_means: Optional[torch.Tensor] = None,
             ref_reject_means: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
+        valid_pair = (
+            (chosen_lengths > 0) & (reject_lengths > 0)
+            if (chosen_lengths is not None and reject_lengths is not None)
+            else None
+        )
+
+        def _mask_input(t: torch.Tensor, fill_val: float = 0.0) -> torch.Tensor:
+            if valid_pair is None:
+                return t
+            return torch.where(valid_pair, t, torch.full_like(t, fill_val))
+
+        if self.loss_type in ('orpo', 'simpo'):
+            if policy_chosen_means is None:
+                if chosen_lengths is None:
+                    raise ValueError(f"DPOLoss(loss_type='{self.loss_type}') requires policy_chosen_means or chosen_lengths")
+                policy_chosen_means = policy_chosen_logps.float() / chosen_lengths.float().clamp(min=1.0)
+            if policy_reject_means is None:
+                if reject_lengths is None:
+                    raise ValueError(f"DPOLoss(loss_type='{self.loss_type}') requires policy_reject_means or reject_lengths")
+                policy_reject_means = policy_reject_logps.float() / reject_lengths.float().clamp(min=1.0)
+
         if self.loss_type == 'orpo':
-            p_chosen = torch.clamp(policy_chosen_means.float(), max=-1e-7)
+            p_chosen = torch.clamp(_mask_input(policy_chosen_means.float(), -1.0), max=-1e-7)
             log_odds_chosen = p_chosen - log1mexp(p_chosen)
 
-            p_reject = torch.clamp(policy_reject_means.float(), max=-1e-7)
+            p_reject = torch.clamp(_mask_input(policy_reject_means.float(), -1.0), max=-1e-7)
             log_odds_rejected = p_reject - log1mexp(p_reject)
 
             log_odds_ratio = log_odds_chosen - log_odds_rejected
@@ -863,17 +944,19 @@ class DPOLoss(nn.Module):
         if self.loss_type == 'simpo':
             # SimPO: Simple Preference Optimization
             # Incorporates label_smoothing regularization
-            logits = (policy_chosen_means.float() - policy_reject_means.float()) - (self.simpo_gamma / self.beta)
+            pc_mean = _mask_input(policy_chosen_means.float())
+            pr_mean = _mask_input(policy_reject_means.float())
+            logits = (pc_mean - pr_mean) - (self.simpo_gamma / self.beta)
             losses = (
                 -F.logsigmoid(self.beta * logits) * (1.0 - self.label_smoothing)
                 - F.logsigmoid(-self.beta * logits) * self.label_smoothing
             )
             return self._masked_mean(losses, chosen_lengths, reject_lengths)
 
-        policy_chosen_logps = policy_chosen_logps.float()
-        policy_reject_logps = policy_reject_logps.float()
-        ref_chosen_logps = ref_chosen_logps.float() if ref_chosen_logps is not None else torch.zeros_like(policy_chosen_logps)
-        ref_reject_logps = ref_reject_logps.float() if ref_reject_logps is not None else torch.zeros_like(policy_reject_logps)
+        policy_chosen_logps = _mask_input(policy_chosen_logps.float())
+        policy_reject_logps = _mask_input(policy_reject_logps.float())
+        ref_chosen_logps = _mask_input(ref_chosen_logps.float()) if ref_chosen_logps is not None else torch.zeros_like(policy_chosen_logps)
+        ref_reject_logps = _mask_input(ref_reject_logps.float()) if ref_reject_logps is not None else torch.zeros_like(policy_reject_logps)
 
         pi_logratios = policy_chosen_logps - policy_reject_logps
         ref_logratios = ref_chosen_logps - ref_reject_logps
@@ -889,8 +972,8 @@ class DPOLoss(nn.Module):
                 ipo_delta = chosen_avg_score - reject_avg_score
             elif (policy_chosen_means is not None and ref_chosen_means is not None and
                   policy_reject_means is not None and ref_reject_means is not None):
-                chosen_avg_score = policy_chosen_means.float() - ref_chosen_means.float()
-                reject_avg_score = policy_reject_means.float() - ref_reject_means.float()
+                chosen_avg_score = _mask_input(policy_chosen_means.float()) - _mask_input(ref_chosen_means.float())
+                reject_avg_score = _mask_input(policy_reject_means.float()) - _mask_input(ref_reject_means.float())
                 ipo_delta = chosen_avg_score - reject_avg_score
             else:
                 ipo_delta = logits
@@ -929,6 +1012,10 @@ class PPOLoss(nn.Module):
         :param value_loss_type: 价值函数损失类型，支持 'mse' 或 'huber'。
         """
         super().__init__()
+        if value_loss_type not in ('mse', 'huber'):
+            raise ValueError(f"Unsupported value_loss_type: '{value_loss_type}'. Expected 'mse' or 'huber'.")
+        if huber_delta <= 0:
+            raise ValueError(f"huber_delta must be > 0, got {huber_delta}")
         self.clip_eps = clip_eps
         self.vf_coef = vf_coef
         self.huber_delta = huber_delta
@@ -937,8 +1024,8 @@ class PPOLoss(nn.Module):
 
     def _compute_elementwise_vf_loss(self, pred_values: torch.Tensor, target_returns: torch.Tensor) -> torch.Tensor:
         if self.value_loss_type == 'huber':
-            # F.smooth_l1_loss 内部在 |x - y| < beta 二次区间已包含 0.5 系数
-            return F.smooth_l1_loss(pred_values, target_returns, reduction='none', beta=self.huber_delta)
+            # 标准 Huber Loss：|x - y| < delta 区间恒为 0.5 * (x - y)^2，与 MSE 严格对齐且不受 delta 额外缩放
+            return F.huber_loss(pred_values, target_returns, reduction='none', delta=self.huber_delta)
         # 标准 MSE Value Loss: 0.5 * (V - R)^2，与 Huber 二次区间的 0.5 系数严格对齐
         return 0.5 * ((pred_values - target_returns) ** 2)
 
@@ -991,7 +1078,8 @@ class PPOLoss(nn.Module):
             value_loss = self._compute_elementwise_vf_loss(safe_values, safe_returns)
 
         # Apply mask and average (MSE 与 Huber 内部均已包含 0.5 系数，外层无需重复乘 0.5)
-        value_loss = torch.where(value_valid_bool, value_loss, torch.zeros_like(value_loss)).sum() / value_valid_bool.float().sum().clamp(min=1.0)
+        value_denom = _get_global_valid_token_denom(value_valid_bool.float().sum())
+        value_loss = torch.where(value_valid_bool, value_loss, torch.zeros_like(value_loss)).sum() / value_denom
         value_loss = value_loss * self.vf_coef
 
         # Actor Loss (策略损失)
@@ -1012,7 +1100,8 @@ class PPOLoss(nn.Module):
         # 取两者中较小的一个，并加负号（因为我们要最大化这个目标，所以最小化它的负值）
         # 我们只关心生成部分（由mask标记）的损失
         per_token_surr = torch.where(valid_bool, torch.min(surr1, surr2), torch.zeros_like(surr1))
-        actor_loss = -torch.sum(per_token_surr) / torch.sum(mask).clamp(min=1.0)
+        actor_denom = _get_global_valid_token_denom(mask.float().sum())
+        actor_loss = -torch.sum(per_token_surr) / actor_denom
 
         # 总损失
         total_loss = actor_loss + value_loss
@@ -1063,10 +1152,24 @@ class GRPOLoss(nn.Module):
                 self.clip_eps_high = clip_eps_high
         else:
             self.clip_eps_high = clip_eps_high if clip_eps_high is not None else clip_eps_low
+        if (
+            delta is not None
+            and loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]
+            and delta < 1.0 + self.clip_eps_high
+        ):
+            raise ValueError(
+                f"Dual-Clip delta ({delta}) must be >= 1.0 + clip_eps_high ({1.0 + self.clip_eps_high}) "
+                f"for loss_type='{loss_type}'"
+            )
         self.delta = delta
         self.importance_sampling_level = importance_sampling_level
         self.loss_type = loss_type
 
+        if loss_type == "sapo":
+            if sapo_temperature_pos <= 0 or sapo_temperature_neg <= 0:
+                raise ValueError(
+                    f"SAPO temperatures must be > 0, got pos={sapo_temperature_pos}, neg={sapo_temperature_neg}"
+                )
         self.sapo_temperature_pos = sapo_temperature_pos
         self.sapo_temperature_neg = sapo_temperature_neg
         self.vespo_k_pos = vespo_k_pos
@@ -1220,21 +1323,26 @@ class GRPOLoss(nn.Module):
 
         masked_loss = torch.where(valid_bool, per_token_loss, torch.zeros_like(completion_mask))
 
+        seq_token_counts = completion_mask.sum(-1)
+
         if self.loss_type in ["grpo", "sapo"]:
-            loss = (masked_loss.sum(-1) / completion_mask.sum(-1).clamp(min=1.0)).mean()
+            valid_seq_denom = _get_global_valid_token_denom((seq_token_counts > 0).float().sum())
+            loss = (masked_loss.sum(-1) / seq_token_counts.clamp(min=1.0)).sum() / valid_seq_denom
         elif self.loss_type in ["bnpo", "cispo", "dapo", "vespo"]:
             # 无论 token 级还是 sequence 级 IS，per_token_loss 均可能因 log_probs、per_token_kl 或 2D advantages 具有 [B, T] 维度，必须屏蔽 Padding
             if avg_tokens_per_micro_batch is not None and avg_tokens_per_micro_batch > 0:
                 loss = masked_loss.sum() / avg_tokens_per_micro_batch
             else:
-                loss = masked_loss.sum() / completion_mask.sum().clamp(min=1.0)
+                loss = masked_loss.sum() / _get_global_valid_token_denom(completion_mask.sum())
         elif self.loss_type == "dr_grpo":
             completion_len = max(completion_len, 1)
-            loss = masked_loss.sum() / (masked_loss.size(0) * completion_len)
+            loss = masked_loss.sum() / max(masked_loss.size(0) * completion_len, 1)
         elif self.loss_type == "luspo":
-            loss = masked_loss.sum(dim=-1).mean()
+            valid_seq_denom = _get_global_valid_token_denom((seq_token_counts > 0).float().sum())
+            loss = masked_loss.sum(dim=-1).sum() / valid_seq_denom
         else:
-            loss = (masked_loss.sum(-1) / completion_mask.sum(-1).clamp(min=1.0)).mean()
+            valid_seq_denom = _get_global_valid_token_denom((seq_token_counts > 0).float().sum())
+            loss = (masked_loss.sum(-1) / seq_token_counts.clamp(min=1.0)).sum() / valid_seq_denom
 
         with torch.no_grad():
             if self.loss_type in ["grpo", "bnpo", "dr_grpo", "dapo", "luspo"]:
@@ -1247,6 +1355,7 @@ class GRPOLoss(nn.Module):
             elif self.loss_type == "cispo":
                 is_clipped = (raw_coef > self.clip_eps_high) & (safe_advantages != 0)
             else:
+                # sapo / vespo 使用软门控而非硬截断，此处统计比率越界比例作为 off-policy 漂移监控指标
                 is_clipped = (
                     ((safe_advantages > 0) & (raw_coef > 1 + self.clip_eps_high)) |
                     ((safe_advantages < 0) & (raw_coef < 1 - self.clip_eps_low))

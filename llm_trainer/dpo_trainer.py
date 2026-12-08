@@ -14,7 +14,7 @@ from .tools import TrainerTools
 from .log import Logger
 from .train_configs import TrainConfig, GenerationService
 from .utils import autocast, get_dpo_collate_fn, log_softmax, disable_dropout_in_model, empty_cache
-from .checkpoint import save_checkpoint, save_steps, restore_rng_state_dict
+from .checkpoint import save_checkpoint, save_steps, restore_rng_state_dict, preserve_rng_state
 from .partition_utils import zero3_trace_guard, add_fused_log_prob_head
 
 
@@ -48,8 +48,9 @@ class DPOTrainer(BaseTrainer):
             generation_service=generation_service,
             gradient_accumulation_steps=self.dpo_config.gradient_accumulation_steps
         )
-        self.ref_model = self._init_ref_model()
         self.criterion = self._init_loss()
+        with preserve_rng_state():
+            self.ref_model = self._init_ref_model()
 
         if self.dpo_config.loss_type == 'orpo' and (self.dpo_config.nll_loss_coef is None or self.dpo_config.nll_loss_coef == 0.0):
             self.dpo_config.nll_loss_coef = 1.0
@@ -135,19 +136,21 @@ class DPOTrainer(BaseTrainer):
         Returns:
             torch.Tensor: Average log probabilities for each sequence in the batch.
         """
-        loss_masks = (labels != -100)
-        loss_masks = loss_masks[:, 1:]
+        vocab_size = self.train_config.model_config.vocab_size
+        shift_labels = labels[:, 1:]
+        loss_masks = (shift_labels != -100) & (shift_labels >= 0) & (shift_labels < vocab_size)
 
         if is_logprobs:
             per_token_logps = logits_or_logprobs
         else:
-            logits = logits_or_logprobs[:, :-1, :]
-            shift_labels = labels[:, 1:].clone()
-            per_token_logps = log_softmax(logits, shift_labels)
+            logits = logits_or_logprobs[:, :-1, :].float()
+            safe_shift_labels = torch.where(loss_masks, shift_labels, torch.full_like(shift_labels, -100))
+            per_token_logps = log_softmax(logits, safe_shift_labels)
 
         # Apply the mask to set log-probs of padding/prompt tokens to 0
-        logprobs_sums = (per_token_logps * loss_masks).sum(-1)
-        logprobs_means = (per_token_logps * loss_masks).sum(-1) / loss_masks.sum(-1).clamp(min=1.0)
+        safe_per_token_logps = torch.where(loss_masks, per_token_logps, torch.zeros_like(per_token_logps))
+        logprobs_sums = safe_per_token_logps.sum(-1)
+        logprobs_means = logprobs_sums / loss_masks.sum(-1).clamp(min=1.0)
         mask_sums = loss_masks.sum(-1)
 
         return logprobs_sums, logprobs_means, mask_sums
@@ -157,11 +160,13 @@ class DPOTrainer(BaseTrainer):
         dpo_loss_accumulation = 0.0
         aux_loss_accumulation = 0.0
         nll_loss_accumulation = 0.0
-        ce_loss_accumulation = 0.0
+        ce_loss_sum_accumulation = 0.0
+        ce_token_count_accumulation = 0.0
         chosen_reward_accumulation = 0.0
         rejected_reward_accumulation = 0.0
         reward_margin_accumulation = 0.0
         reward_accuracy_accumulation = 0.0
+        valid_pair_count_accumulation = 0.0
         global_steps_since_last_save = 0
         global_steps_since_last_eval = 0
         batches_accumulated = 0
@@ -214,7 +219,11 @@ class DPOTrainer(BaseTrainer):
                         has_padding = batch_data.get('has_padding', None)
                         if has_padding is None:
                             pad_id = TrainerTools().tokenizer.pad
-                            has_padding = bool(((raw_chosen_inputs == pad_id).any() or (raw_rejected_inputs == pad_id).any()).item())
+                            has_padding = (
+                                bool(((raw_chosen_inputs == pad_id).any() or (raw_rejected_inputs == pad_id).any()).item())
+                                if pad_id is not None
+                                else False
+                            )
 
                         chosen_inputs: torch.Tensor = raw_chosen_inputs.to(TrainerTools().parallel.device)
                         chosen_labels: torch.Tensor = batch_data['chosen_labels'].to(TrainerTools().parallel.device)
@@ -293,10 +302,10 @@ class DPOTrainer(BaseTrainer):
                             local_chosen_tokens = chosen_mask_sums.sum().float()
                             local_chosen_logps_sum = policy_chosen_logps.sum()
 
-                            # 记录未受分布式 world_size 缩放干扰的真实单卡 Token 平均交叉熵，用于指标监控与困惑度 (PPL) 计算
-                            ce_loss = torch.where(
+                            # 累加全局 Token 级交叉熵总和与有效 Token 数，避免部分卡全 -100 或长短批不均导致 metrics/ppl 监控偏差
+                            ce_loss_sum = torch.where(
                                 local_chosen_tokens > 0,
-                                -(local_chosen_logps_sum / local_chosen_tokens.clamp(min=1.0)).detach(),
+                                (-local_chosen_logps_sum).detach().float(),
                                 torch.zeros_like(local_chosen_tokens),
                             )
 
@@ -356,6 +365,14 @@ class DPOTrainer(BaseTrainer):
                                 reward_margin = chosen_rewards - rejected_rewards
                                 reward_accuracy = (chosen_rewards > rejected_rewards).float()
 
+                                valid_pair = (chosen_mask_sums > 0) & (rejected_mask_sums > 0)
+                                valid_pair_count = valid_pair.float().sum()
+                                zero_f = torch.zeros_like(chosen_rewards, dtype=torch.float32)
+                                chosen_reward_sum = torch.where(valid_pair, chosen_rewards.float(), zero_f).sum()
+                                rejected_reward_sum = torch.where(valid_pair, rejected_rewards.float(), zero_f).sum()
+                                reward_margin_sum = torch.where(valid_pair, reward_margin.float(), zero_f).sum()
+                                reward_accuracy_sum = torch.where(valid_pair, reward_accuracy.float(), zero_f).sum()
+
                         total_loss_unscaled = loss + aux_loss + nll_loss
 
                         window_start = batch - batches_accumulated
@@ -378,12 +395,14 @@ class DPOTrainer(BaseTrainer):
                         dpo_loss_accumulation += loss.detach().item()
                         aux_loss_accumulation += aux_loss.detach().item()
                         nll_loss_accumulation += nll_loss.detach().item()
-                        ce_loss_accumulation += ce_loss.detach().item()
+                        ce_loss_sum_accumulation += ce_loss_sum.item()
+                        ce_token_count_accumulation += local_chosen_tokens.detach().item()
 
-                        chosen_reward_accumulation += chosen_rewards.mean().item()
-                        rejected_reward_accumulation += rejected_rewards.mean().item()
-                        reward_margin_accumulation += reward_margin.mean().item()
-                        reward_accuracy_accumulation += reward_accuracy.mean().item()
+                        chosen_reward_accumulation += chosen_reward_sum.item()
+                        rejected_reward_accumulation += rejected_reward_sum.item()
+                        reward_margin_accumulation += reward_margin_sum.item()
+                        reward_accuracy_accumulation += reward_accuracy_sum.item()
+                        valid_pair_count_accumulation += valid_pair_count.item()
 
                         batches_accumulated += 1
 
@@ -393,28 +412,42 @@ class DPOTrainer(BaseTrainer):
                             global_steps_since_last_eval += 1
 
                             avg_total_loss, avg_dpo_loss, \
-                            avg_aux_loss, avg_nll_loss, avg_ce_loss, \
-                            avg_chosen_reward, avg_rejected_reward, \
-                            avg_reward_margin, avg_reward_accuracy = self._avg_loss(
+                            avg_aux_loss, avg_nll_loss, avg_ce_sum, avg_ce_tokens, \
+                            avg_chosen_reward_sum, avg_rejected_reward_sum, \
+                            avg_reward_margin_sum, avg_reward_accuracy_sum, avg_valid_pairs = self._avg_loss(
                                 losses=[
                                     loss_accumulation,
                                     dpo_loss_accumulation,
                                     aux_loss_accumulation,
                                     nll_loss_accumulation,
-                                    ce_loss_accumulation,
+                                    ce_loss_sum_accumulation,
+                                    ce_token_count_accumulation,
                                     chosen_reward_accumulation,
                                     rejected_reward_accumulation,
                                     reward_margin_accumulation,
-                                    reward_accuracy_accumulation
+                                    reward_accuracy_accumulation,
+                                    valid_pair_count_accumulation
                                 ],
                                 batches_accumulated=batches_accumulated
                             )
+                            avg_ce_loss = (avg_ce_sum / avg_ce_tokens) if avg_ce_tokens > 0 else 0.0
+                            if avg_valid_pairs > 0:
+                                avg_chosen_reward = avg_chosen_reward_sum / avg_valid_pairs
+                                avg_rejected_reward = avg_rejected_reward_sum / avg_valid_pairs
+                                avg_reward_margin = avg_reward_margin_sum / avg_valid_pairs
+                                avg_reward_accuracy = avg_reward_accuracy_sum / avg_valid_pairs
+                            else:
+                                avg_chosen_reward = 0.0
+                                avg_rejected_reward = 0.0
+                                avg_reward_margin = 0.0
+                                avg_reward_accuracy = 0.0
 
                             try:
                                 perplexity = math.exp(avg_ce_loss) if avg_ce_loss < 20 else float('inf')
                             except OverflowError:
                                 perplexity = float('inf')
 
+                            loss_log_name = 'ipo' if getattr(self.criterion, 'ipo', False) else self.dpo_config.loss_type
                             self._log(
                                 keys={
                                     'epoch': epoch,
@@ -423,10 +456,10 @@ class DPOTrainer(BaseTrainer):
                                 },
                                 values={
                                     'loss/total': avg_total_loss,
-                                    f'loss/{self.dpo_config.loss_type}': avg_dpo_loss,
+                                    f'loss/{loss_log_name}': avg_dpo_loss,
                                     'loss/moe_aux': avg_aux_loss,
                                     'loss/nll': avg_nll_loss,
-                                    'metrics/ppl': round(perplexity, 4) if avg_ce_loss > 0 else float('inf'),
+                                    'metrics/ppl': round(perplexity, 4) if avg_ce_loss >= 0 else float('inf'),
                                     'reward/chosen': avg_chosen_reward,
                                     'reward/rejected': avg_rejected_reward,
                                     'reward/margin': avg_reward_margin,
@@ -438,22 +471,36 @@ class DPOTrainer(BaseTrainer):
                             dpo_loss_accumulation = 0.0
                             aux_loss_accumulation = 0.0
                             nll_loss_accumulation = 0.0
-                            ce_loss_accumulation = 0.0
+                            ce_loss_sum_accumulation = 0.0
+                            ce_token_count_accumulation = 0.0
                             chosen_reward_accumulation = 0.0
                             rejected_reward_accumulation = 0.0
                             reward_margin_accumulation = 0.0
                             reward_accuracy_accumulation = 0.0
+                            valid_pair_count_accumulation = 0.0
                             batches_accumulated = 0
 
                             if 0 < self.train_config.save_interval <= global_steps_since_last_save:
-                                save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
-                                save_steps(
-                                    epoch=epoch,
-                                    file_idx=file_idx,
-                                    batch_idx=batch + 1,
-                                    lr_scheduler=self.lr_scheduler,
-                                    dataloader_rng_state=dataloader_rng_state
-                                )
+                                next_batch_idx = batch + 1
+                                is_epoch_last_batch = (next_batch_idx >= batch_count_per_file) and (file_idx + 1 >= file_count)
+                                if not is_epoch_last_batch:
+                                    save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
+                                    if next_batch_idx >= batch_count_per_file:
+                                        save_steps(
+                                            epoch=epoch,
+                                            file_idx=file_idx + 1,
+                                            batch_idx=0,
+                                            lr_scheduler=self.lr_scheduler,
+                                            dataloader_rng_state=None
+                                        )
+                                    else:
+                                        save_steps(
+                                            epoch=epoch,
+                                            file_idx=file_idx,
+                                            batch_idx=next_batch_idx,
+                                            lr_scheduler=self.lr_scheduler,
+                                            dataloader_rng_state=dataloader_rng_state
+                                        )
                                 global_steps_since_last_save = 0
 
                             if 0 < self.train_config.eval_interval <= global_steps_since_last_eval:
@@ -478,7 +525,7 @@ class DPOTrainer(BaseTrainer):
                     del loss
                     del aux_loss
                     del nll_loss
-                    del ce_loss
+                    del ce_loss_sum
                     del total_loss_unscaled
                     del chosen_inputs
                     del chosen_labels
@@ -517,7 +564,13 @@ class DPOTrainer(BaseTrainer):
                 lr_scheduler=self.lr_scheduler
             )
 
+            global_steps_since_last_save = 0
+            global_steps_since_last_eval = 0
+
             TrainerTools().parallel.on_epoch_end(epoch)
-            self._on_epoch_end(tag=f'epoch:{epoch}')
+            try:
+                self._on_epoch_end(tag=f'epoch:{epoch}')
+            except Exception as e:
+                self._on_exception(e, epoch, -1)
 
         TrainerTools().parallel.destroy()

@@ -145,8 +145,8 @@ class DsZero3Config(DsZeROConfig):
     """
     stage: int = field(default=3, init=False)
     sub_group_size: Optional[int] = int(1e9)
-    stage3_prefetch_bucket_size: Optional[Union[str, int]] = 'auto'
-    stage3_param_persistence_threshold: Optional[Union[str, int]] = 'auto'
+    stage3_prefetch_bucket_size: Optional[Union[str, int]] = int(5e8)
+    stage3_param_persistence_threshold: Optional[Union[str, int]] = int(1e5)
     stage3_max_live_parameters: Optional[int] = int(1e9)
     stage3_max_reuse_distance: Optional[int] = int(1e9)
     stage3_gather_16bit_weights_on_model_save: Optional[bool] = True
@@ -171,7 +171,7 @@ class DsFp16Config:
         initial_scale_power (`int`): 动态 loss scale 初始化时的 2 的幂次方大小 (2^16)。
         hysteresis (`int`): 发生 NaN 后推迟放大 scale 的容忍周期。
         min_loss_scale (`int`): loss scale 可以下降到的最小下限。
-        fp16_opt_level (`Optional[str]`): Apex 风格的优化级别（通常 O2）。
+        fp16_opt_level (`Optional[str]`): 已废弃占位字段（DeepSpeed JSON 配置构建时会忽略该项）。
     """
     enabled: Union[str, bool] = 'auto'
     loss_scale: int = 0
@@ -287,6 +287,10 @@ class KDConfig:
     teacher_logits_provider: "TeacherLogitsProvider"
     kd_coef: float = 0.4
 
+    def __post_init__(self):
+        if not (0.0 <= self.kd_coef <= 1.0):
+            raise ValueError(f"KDConfig.kd_coef must be in [0.0, 1.0], got {self.kd_coef}")
+
 
 @dataclass(kw_only=True)
 class GenerateConfig:
@@ -320,12 +324,12 @@ class PretrainConfig:
     无监督预训练 (Pre-Training) 参数配置项。
 
     Args:
-        dataset_block_size (`int`): 序列截断长度。如果不传将取 Model 的 max_position_embedding。
+        dataset_block_size (`Optional[int]`): 序列截断长度。如果不传将取 Model 的 max_position_embeddings。
         gradient_accumulation_steps (`int`): 梯度累积步数，模拟更大的 Batch Size 以适应小显存。
         kd_config (`Optional[KDConfig]`): 知识蒸馏相关配置，若为 None 则不启用。
         chunked_cross_entropy_size (Optional[int]): 分块交叉熵大小，默认为None不分块计算
     """
-    dataset_block_size: int
+    dataset_block_size: Optional[int] = None
     gradient_accumulation_steps: int = 1
     kd_config: Optional[KDConfig] = None
     chunked_cross_entropy_size: Optional[int] = None
@@ -337,7 +341,7 @@ class SFTConfig:
     监督微调 (Supervised Fine-Tuning) 参数配置项。
 
     Args:
-        dataset_block_size (`int`): 序列截断长度。如果不传将取 Model 的 max_position_embedding。
+        dataset_block_size (`Optional[int]`): 序列截断长度。如果不传将取 Model 的 max_position_embeddings。
         mask_prompt (`bool`): 是否使用 ignore_index (-100) Mask 掉输入中的 Prompt 部分，使模型只对回答计算 Loss。
         gradient_accumulation_steps (`int`): 梯度累积步数。
         kd_config (`Optional[KDConfig]`): 知识蒸馏相关配置。
@@ -346,7 +350,7 @@ class SFTConfig:
         pixel_values_provider (`Optional[PixelValuesProvider]`): VLM 训练时，根据 image_tag 提供图像像素矩阵的回调。
         freeze_llm_model (`bool`): VLM 微调中是否冻结底座大模型，仅微调 Projector 投影层。
     """
-    dataset_block_size: int
+    dataset_block_size: Optional[int] = None
     mask_prompt: bool = True
     gradient_accumulation_steps: int = 1
     kd_config: Optional[KDConfig] = None
@@ -362,18 +366,18 @@ class DPOConfig:
     直接偏好优化 (Direct Preference Optimization) 训练配置。
 
     Args:
-        dataset_block_size (`int`): 序列截断长度。如果不传将取 Model 的 max_position_embedding。
+        dataset_block_size (`Optional[int]`): 序列截断长度。如果不传将取 Model 的 max_position_embeddings。
         ref_model_weights_path (Optional[str]): 参考模型 (Reference Model) 的初始化权重路径。
         mask_prompt (`bool`): 是否在 Chosen 和 Rejected 数据中屏蔽掉 Prompt 部分的损失。
         gradient_accumulation_steps (`int`): 梯度累积步数。
-        loss_type (`str`): 偏好对齐算法，支持 'dpo', 'orpo', 'simpo'。
+        loss_type (`str`): 偏好对齐算法，支持 'dpo', 'ipo', 'orpo', 'simpo'。
         loss_beta (`float`): DPO 的 KL 散度约束强度参数 (通常为 0.1)。值越大，模型越紧贴参考模型。
         loss_label_smoothing (`float`): DPO Loss 的标签平滑系数 (c-DPO 变体)。
         loss_ipo (`bool`): 是否采用 IPO (Identity Preference Optimization) 的 Loss 形式。
         nll_loss_coef (`Optional[float]`): 加入辅助的负对数似然 (NLL) 损失权重，缓解 DPO 生成质量退化。ORPO 必须设置此项 (通常为 1.0)
         simpo_gamma (`float`): SimPO 算法独有的 Target Reward Margin 参数 (建议 0.5~2.0)。
     """
-    dataset_block_size: int
+    dataset_block_size: Optional[int] = None
     ref_model_weights_path: Optional[str] = None
     mask_prompt: bool = True
     gradient_accumulation_steps: int = 1
@@ -435,6 +439,17 @@ class PPOConfig:
     normalize_method: str = 'RunningMeanStd'
     freeze_value_backbone: bool = False
     generate_config: GenerateConfig = field(default_factory=lambda: GenerateConfig(top_p=1.0))
+
+    def __post_init__(self):
+        if self.kl_beta < 0:
+            raise ValueError(f"PPOConfig.kl_beta must be >= 0, got {self.kl_beta}")
+        if self.kl_estimator not in ('k1', 'k3'):
+            raise ValueError(f"Unsupported PPOConfig.kl_estimator '{self.kl_estimator}', expected 'k1' or 'k3'")
+        if self.normalize_method not in ('RunningMeanStd', 'BatchStd'):
+            raise ValueError(
+                f"Unsupported PPOConfig.normalize_method '{self.normalize_method}', "
+                "expected 'RunningMeanStd' or 'BatchStd'"
+            )
 
 
 @dataclass(kw_only=True)
@@ -499,10 +514,14 @@ class GRPOConfig:
     generate_config: GenerateConfig = field(default_factory=lambda: GenerateConfig(top_p=1.0))
 
     def __post_init__(self):
+        if self.loss_beta < 0:
+            raise ValueError(f"GRPOConfig.loss_beta must be >= 0, got {self.loss_beta}")
+        self._cispo_eps_high_overridden_from = None
         if self.loss_type == "cispo":
             # CISPO 中 loss_clip_eps_high 代表重要性采样比率的绝对上界 (ScaleRL 论文推荐值为 5.0)
-            # 若沿用传统相对偏移默认值 0.28 或未设置，自动校准为 5.0
+            # 若沿用传统相对偏移默认值 0.28 或未设置，自动校准为 5.0 并记录原值供 Trainer 打印提示
             if self.loss_clip_eps_high is None or self.loss_clip_eps_high <= 1.0:
+                self._cispo_eps_high_overridden_from = self.loss_clip_eps_high
                 self.loss_clip_eps_high = 5.0
 
 
@@ -545,7 +564,7 @@ class TrainConfig:
     save_interval: int = 100
     eval_interval: int = 100
     is_gradient_checkpointing: bool = False
-    gradient_clipping: float = 1.0
+    gradient_clipping: Optional[float] = 1.0
 
     pretrain_config: Optional[PretrainConfig] = None
     sft_config: Optional[SFTConfig] = None
@@ -558,6 +577,10 @@ class TrainConfig:
             self.ds_config.activation_checkpointing = DsActivationCheckpointingConfig()
         elif not self.is_gradient_checkpointing and self.ds_config is not None and self.ds_config.activation_checkpointing is not None:
             self.is_gradient_checkpointing = True
+
+        for stage_cfg in (self.pretrain_config, self.sft_config, self.dpo_config):
+            if stage_cfg is not None and stage_cfg.dataset_block_size is None:
+                stage_cfg.dataset_block_size = self.model_config.max_position_embeddings
 
 
 class RewardFun(Protocol):

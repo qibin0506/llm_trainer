@@ -36,7 +36,18 @@ def set_seed(seed):
         torch.mps.manual_seed(seed)
 
 
+def _resolve_pad_token_id() -> int:
+    tokenizer = TrainerTools().tokenizer
+    if tokenizer.pad is not None:
+        return tokenizer.pad
+    if tokenizer.end is not None:
+        return tokenizer.end
+    return 0
+
+
 def autocast(device_type):
+    if device_type == 'cpu':
+        return nullcontext()
     if TrainerTools().use_amp:
         return torch.autocast(
             device_type=device_type,
@@ -139,17 +150,34 @@ def is_fp16_supported():
     return False
 
 
-def empty_cache():
-    device_type = TrainerTools().parallel.device_type
+def empty_cache(device: Optional[Union[str, torch.device]] = None):
+    if device is not None:
+        dev = torch.device(device) if isinstance(device, str) else device
+        device_type = dev.type
+    else:
+        dev = None
+        device_type = TrainerTools().parallel.device_type
 
     if device_type == 'npu' and hasattr(torch, 'npu') and torch.npu.is_available():
-        torch.npu.empty_cache()
+        if dev is not None and dev.index is not None:
+            with torch.npu.device(dev):
+                torch.npu.empty_cache()
+        else:
+            torch.npu.empty_cache()
     elif device_type == 'mlu' and hasattr(torch, 'mlu') and torch.mlu.is_available():
-        torch.mlu.empty_cache()
+        if dev is not None and dev.index is not None:
+            with torch.mlu.device(dev):
+                torch.mlu.empty_cache()
+        else:
+            torch.mlu.empty_cache()
     elif device_type == 'mps' and hasattr(torch.backends, 'mps') and torch.backends.mps.is_available():
         torch.mps.empty_cache()
     elif device_type == 'cuda' and torch.cuda.is_available():
-        torch.cuda.empty_cache()
+        if dev is not None and dev.index is not None:
+            with torch.cuda.device(dev):
+                torch.cuda.empty_cache()
+        else:
+            torch.cuda.empty_cache()
 
 
 def create_doc_boundary_mask(
@@ -174,10 +202,16 @@ def create_doc_boundary_mask(
     """
     # 获取 batch size 和 sequence length
     bsz, seq_len = input_ids.shape
+    if seq_len == 0:
+        return torch.empty((bsz, 1, 0, 0), device=input_ids.device, dtype=dtype)
 
     # 1. 确定每个 eot_token 的位置
     # is_eot 是一个布尔张量，形状为 (bsz, seq_len)
-    is_eot = (input_ids == TrainerTools().tokenizer.end)
+    end_id = TrainerTools().tokenizer.end
+    if end_id is None:
+        is_eot = torch.zeros_like(input_ids, dtype=torch.bool)
+    else:
+        is_eot = (input_ids == end_id)
 
     # 2. 为每个 token 分配一个文档 ID
     # 我们使用 cumsum (累加和) 来创建递增的文档 ID。一个 token 所属的文档 ID，
@@ -237,8 +271,9 @@ def generate_position_ids(input_ids: torch.Tensor):
     indices = torch.arange(seq_length, device=input_ids.device, dtype=torch.long).unsqueeze(0).expand(batch_size, -1)
     reset_mask = torch.zeros_like(input_ids, dtype=torch.bool)
     reset_mask[:, 0] = True
-    if seq_length > 1:
-        reset_mask[:, 1:] = (input_ids[:, :-1] == TrainerTools().tokenizer.end)
+    end_id = TrainerTools().tokenizer.end
+    if seq_length > 1 and end_id is not None:
+        reset_mask[:, 1:] = (input_ids[:, :-1] == end_id)
 
     last_reset_idx = torch.cummax(torch.where(reset_mask, indices, 0), dim=1).values
     return indices - last_reset_idx
@@ -256,13 +291,17 @@ def calc_position_ids(attention_mask: torch.Tensor) -> torch.Tensor:
 
 def repeat_image_tok(
         tokens: torch.Tensor,
-        tokens_per_image: int,
-        attention_mask: Optional[torch.Tensor] = None
+        tokens_per_image: Optional[int],
+        attention_mask: Optional[torch.Tensor] = None,
+        image_tok: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
     # tokens_per_image=3 -> <image>...xxxx -> <image><image><image>...xxx
-    image_tok = TrainerTools().tokenizer.image
+    if image_tok is None:
+        image_tok = TrainerTools().tokenizer.image
+    if image_tok is None or tokens_per_image is None or tokens_per_image <= 1:
+        return tokens, attention_mask
     mask = (tokens == image_tok)
-    if not mask.any() or tokens_per_image <= 1:
+    if not mask.any():
         return tokens, attention_mask
 
     # 计算每个位置的重复次数：默认为1，image token 位置为 tokens_per_image
@@ -283,23 +322,27 @@ def repeat_image_tok(
 def batch_repeat_image_tok(
         tokens: torch.Tensor,
         tokens_per_image: int,
-        attention_mask: Optional[torch.Tensor] = None
+        attention_mask: Optional[torch.Tensor] = None,
+        image_tok: Optional[int] = None,
 ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    if len(tokens) == 0:
+        return tokens, attention_mask
+
     new_tokens_list = []
     new_masks_list = []
     has_mask = attention_mask is not None
-    pad_id = TrainerTools().tokenizer.pad
+    pad_id = _resolve_pad_token_id()
 
     for i in range(len(tokens)):
         token_seq = tokens[i]
         mask_seq = attention_mask[i] if has_mask else None
 
         if has_mask:
-            new_tok, new_mask = repeat_image_tok(token_seq, tokens_per_image, mask_seq)
+            new_tok, new_mask = repeat_image_tok(token_seq, tokens_per_image, mask_seq, image_tok=image_tok)
             new_tokens_list.append(new_tok)
             new_masks_list.append(new_mask)
         else:
-            new_tok, _ = repeat_image_tok(token_seq, tokens_per_image)
+            new_tok, _ = repeat_image_tok(token_seq, tokens_per_image, image_tok=image_tok)
             new_tokens_list.append(new_tok)
 
     max_len = max(t.size(0) for t in new_tokens_list)
@@ -325,7 +368,9 @@ def batch_repeat_image_tok(
     return ret_tokens, None
 
 
-def build_left_pad_attention_mask(tokens: torch.Tensor, pad_token_id: int) -> torch.Tensor:
+def build_left_pad_attention_mask(tokens: torch.Tensor, pad_token_id: Optional[int]) -> torch.Tensor:
+    if pad_token_id is None:
+        return torch.ones_like(tokens, dtype=torch.long)
     mask = ((tokens != pad_token_id).cumsum(dim=1) > 0).long()
     if mask.shape[1] > 0:
         all_zero = (mask == 0).all(dim=1)
@@ -336,7 +381,7 @@ def build_left_pad_attention_mask(tokens: torch.Tensor, pad_token_id: int) -> to
 
 def pretrain_collate_fn(batch_data):
     # [[x,x,x], [y,y,y]]
-    pad_id = TrainerTools().tokenizer.pad
+    pad_id = _resolve_pad_token_id()
     lengths = torch.tensor([len(x) for x in batch_data], dtype=torch.long)
     inputs = pad_sequence(batch_data, batch_first=True, padding_value=pad_id)
     # crossEntropy默认的ignore_index是-100
@@ -361,7 +406,7 @@ def get_sft_collate_fn(mask_prompt: bool):
             batch_train_data.append(item['inputs'])
             image_tags.append(item.get('image_tag'))
 
-        pad_id = TrainerTools().tokenizer.pad
+        pad_id = _resolve_pad_token_id()
         lengths = torch.tensor([len(x) for x in batch_train_data], dtype=torch.long)
         inputs = pad_sequence(batch_train_data, batch_first=True, padding_value=pad_id)
         labels = pad_sequence(batch_train_data, batch_first=True, padding_value=-100)
@@ -396,7 +441,7 @@ def get_dpo_collate_fn(mask_prompt: bool):
         for key in ['chosen', 'rejected']:
             max_len = max(max(len(item[key]) for item in batch_data), max_len)
 
-        pad_id = TrainerTools().tokenizer.pad
+        pad_id = _resolve_pad_token_id()
         for item in batch_data:
             chosen_sequence = item['chosen']
             chosen_lengths.append(len(chosen_sequence))
@@ -438,67 +483,6 @@ def get_dpo_collate_fn(mask_prompt: bool):
     return dpo_collate_fn
 
 
-def split_batch(data_per_batch: dict) -> list[dict]:
-    """
-    from: data_per_batch("sequences": [group_size, max_generate_len] ...)
-    to:   [dict("sequences": [max_generate_len] ...) ... group_size]
-    """
-
-    group_size = data_per_batch['sequence_ids'].size(0)
-    # [{"sequence_ids": xxx, "old_log_probs": xxx...}, ...]
-    group_data = [{} for _ in range(group_size)]
-
-    keys = (
-        'sequence_ids',
-        'old_log_probs',
-        'ref_log_probs',
-        'advantages',
-        'attention_mask',
-        'mask',
-    )
-
-    for key in keys:
-        value = data_per_batch[key]
-        if value is None:
-            vals = [None] * group_size
-        else:
-            vals = torch.unbind(value)
-
-        for i, v in enumerate(vals):
-            group_data[i][key] = v
-
-    return group_data
-
-
-def join_batch(batch_data: list[dict]) -> dict:
-    """
-    from: [dict("sequences": [max_generate_len] ...), ...]
-    to:   dict("sequences": max_generate_len, ...)
-    """
-
-    result = {}
-    keys = (
-        'sequence_ids',
-        'old_log_probs',
-        'ref_log_probs',
-        'advantages',
-        'attention_mask',
-        'mask',
-    )
-
-    for key in keys:
-        # [sequence_ids, sequence_ids ...]
-        # shape [batch_size, seq_len]
-        vals = [item[key] for item in batch_data]
-        if all(v is not None for v in vals):
-            data = _zero_pad_sequences(vals, "left")
-        else:
-            data = None
-        result[key] = data
-
-    return result
-
-
 # 默认使用torch提供的pad_sequence
 # 如果pad_sequence不支持padding_side参数，则将改参数置为False，使用反转的方式
 _use_origin_pad_sequence = True
@@ -530,14 +514,21 @@ _log_softmax_method = 2
 def log_softmax(logits, index) -> torch.Tensor:
     if _log_softmax_method == 2:
         original_shape = index.shape
+        vocab_size = logits.shape[-1]
+        flat_index = index.reshape(-1)
+        safe_index = torch.where(
+            (flat_index >= 0) & (flat_index < vocab_size),
+            flat_index,
+            torch.full_like(flat_index, -100)
+        )
         loss = F.cross_entropy(
-            logits.reshape(-1, logits.shape[-1]),
-            index.reshape(-1),
+            logits.reshape(-1, vocab_size).float(),
+            safe_index,
             ignore_index=-100,
             reduction='none'
         )
 
-        return -loss.view(original_shape).float()
+        return -loss.view(original_shape)
 
     if _log_softmax_method == 1:
         return _selective_log_softmax(logits, index)
@@ -593,6 +584,9 @@ def truncate_sequences_at_eos(
     Returns:
         torch.Tensor: 截断后的序列，形状与输入相同。
     """
+    if sequences.shape[1] == 0 or eos_token_id is None:
+        return sequences.clone()
+
     # 创建一个布尔掩码，标记所有EOS token的位置
     eos_mask = (sequences == eos_token_id)
 
@@ -626,16 +620,20 @@ def truncate_sequences_at_eos(
 
 
 def disable_dropout_in_model(model: torch.nn.Module) -> None:
-    if hasattr(model, "config"):
-        if hasattr(model.config, "attention_dropout"):
-            model.config.attention_dropout = 0.0
-        if getattr(model.config, "moe_config", None) is not None:
-            if hasattr(model.config.moe_config, "router_jitter_noise"):
-                model.config.moe_config.router_jitter_noise = 0.0
-            if hasattr(model.config.moe_config, "drop_tokens"):
-                model.config.moe_config.drop_tokens = False
-
+    seen_configs = set()
     for module in model.modules():
+        cfg = getattr(module, "config", None)
+        if cfg is not None and id(cfg) not in seen_configs:
+            seen_configs.add(id(cfg))
+            if hasattr(cfg, "attention_dropout"):
+                cfg.attention_dropout = 0.0
+            moe_cfg = getattr(cfg, "moe_config", None)
+            if moe_cfg is not None:
+                if hasattr(moe_cfg, "router_jitter_noise"):
+                    moe_cfg.router_jitter_noise = 0.0
+                if hasattr(moe_cfg, "drop_tokens"):
+                    moe_cfg.drop_tokens = False
+
         if isinstance(module, torch.nn.Dropout):
             module.p = 0.0
         if hasattr(module, "drop_rate"):
@@ -646,13 +644,15 @@ def _masked_mean_and_var(
         values: torch.Tensor,
         mask: torch.Tensor,
         unbiased: bool = True,
-        distributed: bool = True
+        distributed: bool = True,
+        compute_var: bool = True
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute mean and variance of tensor with masked values, supporting distributed all_reduce."""
     values_fp32 = values.float()
     mask_fp32 = mask.float()
-    val_sum = (values_fp32 * mask_fp32).sum()
-    mask_sum = mask_fp32.sum()
+    valid_mask = mask_fp32 > 0
+    val_sum = torch.where(valid_mask, values_fp32 * mask_fp32, torch.zeros_like(values_fp32)).sum()
+    mask_sum = torch.where(valid_mask, mask_fp32, torch.zeros_like(mask_fp32)).sum()
 
     is_distributed = (
             distributed
@@ -664,12 +664,12 @@ def _masked_mean_and_var(
     target_device = None
     if is_distributed:
         stats = torch.stack([val_sum, mask_sum])
-        needs_cuda_transfer = (
+        needs_device_transfer = (
             stats.device.type == 'cpu'
-            and dist.get_backend() == 'nccl'
-            and torch.cuda.is_available()
+            and dist.get_backend() in ('nccl', 'hccl', 'cncl')
+            and TrainerTools().parallel.device_type != 'cpu'
         )
-        if needs_cuda_transfer:
+        if needs_device_transfer:
             target_device = torch.device(TrainerTools().parallel.device)
             stats_dev = stats.to(target_device)
             dist.all_reduce(stats_dev, op=dist.ReduceOp.SUM)
@@ -679,8 +679,10 @@ def _masked_mean_and_var(
         val_sum, mask_sum = stats[0], stats[1]
 
     mean = val_sum / mask_sum.clamp(min=1.0)
-    centered = values_fp32 - mean
-    var_sum = (centered**2 * mask_fp32).sum()
+    if not compute_var:
+        return mean, torch.tensor(0.0, device=values.device, dtype=torch.float32)
+    centered = torch.where(valid_mask, values_fp32 - mean, torch.zeros_like(values_fp32))
+    var_sum = torch.where(valid_mask, (centered**2) * mask_fp32, torch.zeros_like(values_fp32)).sum()
 
     if is_distributed:
         var_stats = torch.stack([var_sum])
@@ -711,9 +713,14 @@ def _masked_mean(
 ) -> torch.Tensor:
     """Compute mean of tensor with masked values."""
     if axis is not None:
-        return (values.float() * mask.float()).sum(axis=axis) / mask.float().sum(axis=axis).clamp(min=1.0)
+        values_fp32 = values.float()
+        mask_fp32 = mask.float()
+        valid_mask = mask_fp32 > 0
+        val_sum = torch.where(valid_mask, values_fp32 * mask_fp32, torch.zeros_like(values_fp32)).sum(axis=axis)
+        mask_sum = torch.where(valid_mask, mask_fp32, torch.zeros_like(mask_fp32)).sum(axis=axis)
+        return val_sum / mask_sum.clamp(min=1.0)
     else:
-        mean, _ = _masked_mean_and_var(values, mask, distributed=distributed)
+        mean, _ = _masked_mean_and_var(values, mask, distributed=distributed, compute_var=False)
         return mean
 
 
@@ -856,7 +863,8 @@ def _zero_pad_sequences(sequences: list[torch.Tensor], side: str = "left") -> to
     padded_sequences = []
     for seq in sequences:
         pad_len = max_len - seq.size(0)
-        padding = (pad_len, 0) if side == "left" else (0, pad_len)
+        dim0_pad = (pad_len, 0) if side == "left" else (0, pad_len)
+        padding = (0, 0) * (seq.dim() - 1) + dim0_pad
         padded_sequences.append(F.pad(seq, padding))
     return torch.stack(padded_sequences, dim=0)
 
@@ -940,6 +948,10 @@ def _build_deepspeed_kwargs(
 
 def _build_zero_config(zero_config: DsZeROConfig) -> Dict[str, Any]:
     zero_opt = {k: v for k, v in asdict(zero_config).items() if v is not None}
+    if zero_opt.get("stage3_prefetch_bucket_size") == "auto":
+        zero_opt["stage3_prefetch_bucket_size"] = int(5e8)
+    if zero_opt.get("stage3_param_persistence_threshold") == "auto":
+        zero_opt["stage3_param_persistence_threshold"] = int(1e5)
 
     for offload_key in ('offload_optimizer', 'offload_param'):
         offload_cfg = getattr(zero_config, offload_key, None)
@@ -988,34 +1000,77 @@ class RunningMeanStd(nn.Module):
         self.shape = shape
         self.epsilon = epsilon
 
-        self.register_buffer("mean", torch.zeros(shape, dtype=torch.float64))
-        self.register_buffer("var", torch.ones(shape, dtype=torch.float64))
-        self.register_buffer("count", torch.tensor(1e-4, dtype=torch.float64))
+        init_dtype = torch.float32 if TrainerTools().parallel.device_type == 'mps' else torch.float64
+        self.register_buffer("mean", torch.zeros(shape, dtype=init_dtype))
+        self.register_buffer("var", torch.ones(shape, dtype=init_dtype))
+        self.register_buffer("count", torch.tensor(1e-4, dtype=init_dtype))
+
+    @staticmethod
+    def _stat_dtype(device: torch.device) -> torch.dtype:
+        return torch.float32 if device.type == 'mps' else torch.float64
 
     def update(self, x: torch.Tensor):
-        x = x.to(dtype=torch.float64)
         device = x.device
-        count = x.numel()
+        stat_dtype = self._stat_dtype(device)
+        x = x.to(dtype=stat_dtype)
 
-        # 兼容空 Tensor 输入，防止多卡通信死锁
-        if count > 0:
-            batch_sum = x.sum()
-            batch_sum_sq = (x ** 2).sum()
+        if len(self.shape) == 0:
+            count = x.numel()
+            # 兼容空 Tensor 输入，防止多卡通信死锁
+            if count > 0:
+                batch_sum = x.sum()
+                batch_sum_sq = (x ** 2).sum()
+            else:
+                batch_sum = torch.tensor(0.0, device=device, dtype=stat_dtype)
+                batch_sum_sq = torch.tensor(0.0, device=device, dtype=stat_dtype)
         else:
-            batch_sum = torch.tensor(0.0, device=device, dtype=torch.float64)
-            batch_sum_sq = torch.tensor(0.0, device=device, dtype=torch.float64)
+            feature_ndim = len(self.shape)
+            if x.dim() < feature_ndim or tuple(x.shape[-feature_ndim:]) != tuple(self.shape):
+                raise ValueError(f"Expected trailing shape {self.shape}, got {tuple(x.shape)}")
+            reduce_dims = tuple(range(x.dim() - feature_ndim))
+            feature_numel = 1
+            for s in self.shape:
+                feature_numel *= s
+            count = (x.numel() // feature_numel) if feature_numel > 0 else 0
+            if count > 0:
+                batch_sum = x.sum(dim=reduce_dims) if reduce_dims else x
+                batch_sum_sq = (x ** 2).sum(dim=reduce_dims) if reduce_dims else (x ** 2)
+            else:
+                batch_sum = torch.zeros(self.shape, device=device, dtype=stat_dtype)
+                batch_sum_sq = torch.zeros(self.shape, device=device, dtype=stat_dtype)
 
-        batch_count = torch.tensor(count, device=device, dtype=torch.float64)
+        batch_count = torch.tensor(count, device=device, dtype=stat_dtype)
 
         if TrainerTools().parallel.parallel_train and dist.is_available() and dist.is_initialized():
-            stats = torch.stack([batch_count, batch_sum, batch_sum_sq])
-            if stats.device.type == 'cpu' and dist.get_backend() == 'nccl' and torch.cuda.is_available():
-                stats_dev = stats.to(TrainerTools().parallel.device)
-                dist.all_reduce(stats_dev, op=dist.ReduceOp.SUM)
-                stats = stats_dev.to(stats.device)
+            if len(self.shape) == 0:
+                stats = torch.stack([batch_count, batch_sum, batch_sum_sq])
+                if (
+                    stats.device.type == 'cpu'
+                    and dist.get_backend() in ('nccl', 'hccl', 'cncl')
+                    and TrainerTools().parallel.device_type != 'cpu'
+                ):
+                    stats_dev = stats.to(TrainerTools().parallel.device)
+                    dist.all_reduce(stats_dev, op=dist.ReduceOp.SUM)
+                    stats = stats_dev.to(stats.device)
+                else:
+                    dist.all_reduce(stats, op=dist.ReduceOp.SUM)
+                batch_count, batch_sum, batch_sum_sq = stats[0], stats[1], stats[2]
             else:
-                dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-            batch_count, batch_sum, batch_sum_sq = stats[0], stats[1], stats[2]
+                flat_stats = torch.cat([batch_count.reshape(1), batch_sum.reshape(-1), batch_sum_sq.reshape(-1)])
+                if (
+                    flat_stats.device.type == 'cpu'
+                    and dist.get_backend() in ('nccl', 'hccl', 'cncl')
+                    and TrainerTools().parallel.device_type != 'cpu'
+                ):
+                    flat_stats_dev = flat_stats.to(TrainerTools().parallel.device)
+                    dist.all_reduce(flat_stats_dev, op=dist.ReduceOp.SUM)
+                    flat_stats = flat_stats_dev.to(flat_stats.device)
+                else:
+                    dist.all_reduce(flat_stats, op=dist.ReduceOp.SUM)
+                n_feat = batch_sum.numel()
+                batch_count = flat_stats[0]
+                batch_sum = flat_stats[1: 1 + n_feat].reshape(self.shape)
+                batch_sum_sq = flat_stats[1 + n_feat:].reshape(self.shape)
 
         if batch_count.item() == 0:
             return
@@ -1046,12 +1101,15 @@ class RunningMeanStd(nn.Module):
 
     def forward(self, x: torch.Tensor, shift_mean: bool = True) -> torch.Tensor:
         target_dtype = x.dtype
-        x_high = x.to(torch.float64)
+        stat_dtype = self._stat_dtype(x.device)
+        x_high = x.to(dtype=stat_dtype)
+        mean = self.mean.to(device=x.device, dtype=stat_dtype)
+        var = self.var.to(device=x.device, dtype=stat_dtype)
 
         if shift_mean:
-            out = (x_high - self.mean) / torch.sqrt(self.var + self.epsilon)
+            out = (x_high - mean) / torch.sqrt(var + self.epsilon)
         else:
-            out = x_high / torch.sqrt(self.var + self.epsilon)
+            out = x_high / torch.sqrt(var + self.epsilon)
 
         return out.to(target_dtype)
 
@@ -1070,7 +1128,7 @@ def fold_rewards_to_preceding_action(
     :param context_desc: 上下文描述（例如 "PPO" 或 "GRPO"），用于日志提示
     :return: 折叠处理后的 2D 奖励张量
     """
-    if rewards_tensor.dim() != 2:
+    if rewards_tensor.dim() != 2 or rewards_tensor.size(1) == 0:
         return rewards_tensor
 
     device = rewards_tensor.device
@@ -1078,6 +1136,8 @@ def fold_rewards_to_preceding_action(
     non_action_rewards = (rewards_tensor != 0) & (~torch.isnan(rewards_tensor)) & (~action_mask)
 
     if not non_action_rewards.any():
+        if (torch.isnan(rewards_tensor) & (~action_mask)).any():
+            return torch.where(action_mask, rewards_tensor, torch.zeros_like(rewards_tensor))
         return rewards_tensor
 
     if TrainerTools().parallel.is_main_process:
@@ -1120,6 +1180,9 @@ def fold_rewards_to_preceding_action(
         # 将非 Action 位置的奖励清零
         out_rewards[fold_b, fold_t] = 0.0
 
+    # 确保所有非 Action 位置（含整行无任何 Action Token 的样本）均严格清零
+    out_rewards = torch.where(action_mask, out_rewards, torch.zeros_like(out_rewards))
+
     return out_rewards
 
 
@@ -1135,6 +1198,11 @@ def build_completion_mask(
     """
     device = completion_ids.device
     seq_len = completion_ids.size(1)
+    if seq_len == 0:
+        return torch.empty_like(completion_ids, dtype=torch.bool)
+
+    if eos_token_id is None:
+        return (completion_ids != pad_token_id) if pad_token_id is not None else torch.ones_like(completion_ids, dtype=torch.bool)
 
     is_eos = (completion_ids == eos_token_id)
     # 找到每行第一个 EOS 出现的位置，若无 EOS 则指向 seq_len

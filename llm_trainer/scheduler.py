@@ -24,6 +24,8 @@ class LRScheduler(ABC):
     @abstractmethod
     def restore_ckpt_dict(self, ckpt: dict): ...
 
+    def log_current_lr(self): ...
+
 
 class WarmupCosineAnnealingLRScheduler(LRScheduler):
     def __init__(
@@ -37,7 +39,8 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
             cosine_annealing_period: int,  # 每个周期的步数
             cosine_annealing_period_mul: int = 0,  # 周期长度的倍数
             param_group_indices: Optional[List[int]] = None,
-            need_log: bool = False
+            need_log: bool = False,
+            log_initial: bool = True
     ):
         super().__init__()
 
@@ -87,7 +90,7 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
 
         # 由于训练循环中 optimizer.step() 先于 lr_scheduler.step() 执行，
         # 初始化时直接设置第 1 个优化步应使用的学习率（当 warmup_iters > 0 时为 initial_lr + 1 * lr_increment，而非 0.0）
-        self._update_lr()
+        self._update_lr(log=log_initial)
 
     def _get_all_param_groups_lists(self) -> List[list]:
         groups_lists = []
@@ -117,7 +120,11 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
         self._steps += 1
         self._update_lr()
 
-    def _apply_lr(self, lr: float):
+    def log_current_lr(self):
+        if self.logger:
+            self.logger.log(f"step: {self.cur_steps}, lr: {self._current_lr}", log_to_console=False)
+
+    def _apply_lr(self, lr: float, log: bool = True):
         self._current_lr = lr
         ratio = lr / max(self._max_lr, 1e-12)
 
@@ -132,15 +139,15 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
             for param_group, base_max_lr in zip(target_groups, target_max_lrs):
                 param_group['lr'] = base_max_lr * ratio
 
-        if self.logger:
+        if log and self.logger:
             self.logger.log(f"step: {self.cur_steps}, lr: {lr}", log_to_console=False)
 
-    def _update_lr(self):
+    def _update_lr(self, log: bool = True):
         # 1. Warmup 阶段优先判断：_steps 表示已完成的优化步数，因此下一步 (第 _steps + 1 步) 的预热进度为 (_steps + 1)
         if self._steps < self._warmup_iters:
             lr = self._initial_lr + (self._steps + 1) * self._lr_increment
         elif self._steps == 0 and self._warmup_iters == 0:
-            lr = self._initial_lr
+            lr = self._max_lr
         # 2. 未配置余弦退火周期或周期 <= 0 时保持 max_lr
         elif not self._cosine_annealing_period or self._cosine_annealing_period <= 0:
             lr = self._max_lr
@@ -156,22 +163,32 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
             self.T_cur += 1
             calc_t = self.T_cur
 
-            if self.T_cur >= T_max:
-                if self._cosine_annealing_period_mul == 0:
-                    self.T_cur = T_max
-                    calc_t = T_max
+            if self.cycle == 0:
+                if self.T_cur >= T_max:
+                    if self._cosine_annealing_period_mul == 0:
+                        self.T_cur = T_max
+                        calc_t = T_max
+                    else:
+                        self.cycle += 1
+                        self.T_cur = -1
+                        calc_t = T_max
+                        self._cosine_annealing_base_lr = self._max_lr
+                cos_factor = (1 + math.cos(math.pi * calc_t / T_max)) / 2
+            else:
+                # 重启周期（cycle >= 1）：calc_t ∈ [0, T_max - 1]，严格占 T_max 步，从 max_lr 平滑衰减至 min_lr
+                denom = max(1, T_max - 1)
+                if T_max == 1:
+                    cos_factor = 1.0
                 else:
+                    cos_factor = (1 + math.cos(math.pi * min(calc_t, denom) / denom)) / 2
+                if self.T_cur >= T_max - 1:
                     self.cycle += 1
-                    # 置为 -1，保证本步保持在 calc_t = T_max (_min_lr) 结束当前周期，
-                    # 下一步进入新周期时 self.T_cur += 1 恰好为 0 (calc_t = 0)，准确回到峰值 _max_lr
                     self.T_cur = -1
-                    calc_t = T_max
                     self._cosine_annealing_base_lr = self._max_lr
 
-            cos_factor = (1 + math.cos(math.pi * calc_t / T_max)) / 2
             lr = self._min_lr + (self._cosine_annealing_base_lr - self._min_lr) * cos_factor
 
-        self._apply_lr(lr)
+        self._apply_lr(lr, log=log)
 
     def get_ckpt_dict(self) -> dict:
         return {
@@ -198,7 +215,7 @@ class WarmupCosineAnnealingLRScheduler(LRScheduler):
         if 'cycle' in ckpt:
             self.cycle = ckpt['cycle']
 
-        self._apply_lr(self._current_lr)
+        self._apply_lr(self._current_lr, log=False)
 
 
 class NoneLRScheduler(LRScheduler):
@@ -242,6 +259,10 @@ class CompositeLRScheduler(LRScheduler):
     def step(self):
         for scheduler in self.schedulers:
             scheduler.step()
+
+    def log_current_lr(self):
+        for scheduler in self.schedulers:
+            scheduler.log_current_lr()
 
     def get_ckpt_dict(self) -> dict:
         ckpt = {}

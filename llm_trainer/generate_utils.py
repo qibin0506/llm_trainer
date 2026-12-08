@@ -1,7 +1,7 @@
 from typing import Union, Optional, List
 
 import torch
-from llm_model import VlmModel, KVCache
+from llm_model import LlmModel, VlmModel, KVCache
 
 from .tools import TrainerTools
 from .utils import autocast, batch_repeat_image_tok, calc_position_ids, build_left_pad_attention_mask
@@ -21,31 +21,67 @@ def _find_longest_common_prefix(tokens: torch.Tensor) -> int:
     return (~all_match).long().argmax().item()
 
 
+def _resolve_device_type(device: Union[str, torch.device, int, None]) -> str:
+    if device is None or (isinstance(device, str) and not device):
+        return TrainerTools().parallel.device_type
+    return torch.device(device).type
+
+
+def _filter_valid_token_ids(token_ids: Optional[List[Optional[int]]], vocab_size: int) -> List[int]:
+    if not token_ids:
+        return []
+    return [
+        t for t in token_ids
+        if isinstance(t, int) and not isinstance(t, bool) and 0 <= t < vocab_size
+    ]
+
+
+def _resolve_vlm_image_tok(model: Optional[torch.nn.Module]) -> Optional[int]:
+    image_tok_id = None
+    if model is not None and hasattr(model, "vlm_config"):
+        image_tok_id = getattr(model.vlm_config, "image_tok", None)
+    if image_tok_id is None:
+        image_tok_id = getattr(TrainerTools().tokenizer, "image", None)
+    return image_tok_id
+
+
+def _append_vlm_image_suppress_token(
+        model: torch.nn.Module,
+        suppress_tokens: Optional[List[int]]
+) -> Optional[List[int]]:
+    if not isinstance(model, VlmModel):
+        return suppress_tokens
+    image_tok_id = _resolve_vlm_image_tok(model)
+    if image_tok_id is None:
+        return suppress_tokens
+    if suppress_tokens is None:
+        return [image_tok_id]
+    if image_tok_id not in suppress_tokens:
+        return list(suppress_tokens) + [image_tok_id]
+    return suppress_tokens
+
+
 def _repetition_penalty_warper(
         logits: torch.Tensor,
         input_ids: torch.Tensor,
         penalty: float,
-        exclude_tokens: Optional[List[int]] = None
+        exclude_tokens: Optional[List[Optional[int]]] = None
 ) -> torch.Tensor:
-    if penalty == 1.0:
+    if penalty is None or penalty <= 0 or penalty == 1.0:
         return logits
 
     logits = logits.clone()
-    valid_exclude = []
+    valid_exclude = _filter_valid_token_ids(exclude_tokens, logits.shape[-1])
 
     # 暂存需要排除惩罚的特殊 token 的原始 logits
-    if exclude_tokens is not None and len(exclude_tokens) > 0:
-        valid_exclude = [t for t in exclude_tokens if 0 <= t < logits.shape[-1]]
-        if valid_exclude:
-            saved_logits = logits[:, valid_exclude].clone()
-        else:
-            exclude_tokens = None
+    if valid_exclude:
+        saved_logits = logits[:, valid_exclude].clone()
 
     score = torch.gather(logits, 1, input_ids)
     score = torch.where(score < 0, score * penalty, score / penalty)
     logits.scatter_(1, input_ids, score)
 
-    if exclude_tokens is not None and len(exclude_tokens) > 0 and valid_exclude:
+    if valid_exclude:
         logits[:, valid_exclude] = saved_logits
 
     return logits
@@ -53,7 +89,7 @@ def _repetition_penalty_warper(
 
 def _suppress_warper(
         logits: torch.Tensor,
-        suppress_tokens: List[int]
+        suppress_tokens: Optional[List[Optional[int]]]
 ) -> torch.Tensor:
     """
     抑制特殊token输出
@@ -61,8 +97,9 @@ def _suppress_warper(
     :param suppress_tokens:
     :return:
     """
-    if suppress_tokens:
-        logits[..., suppress_tokens] = -float("inf")
+    valid_suppress = _filter_valid_token_ids(suppress_tokens, logits.shape[-1])
+    if valid_suppress:
+        logits[..., valid_suppress] = -float("inf")
 
     return logits
 
@@ -91,6 +128,9 @@ def _top_k_warper(
     :param top_k:
     :return:
     """
+    if top_k is None or top_k <= 0:
+        return logits
+
     # [batch, top_k]
     top_k = min(top_k, logits.shape[-1])
     topk_logits, _ = torch.topk(logits, k=top_k)
@@ -181,21 +221,37 @@ def _generate(
     :param suppress_tokens: 要抑制的tokens
     :param device:
     """
-    special_tokens = list(TrainerTools().tokenizer.get_special_tokens_dict().values())
+    if temperature is not None and temperature < 0:
+        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+
+    special_tokens = [
+        t for t in TrainerTools().tokenizer.get_special_tokens_dict().values()
+        if t is not None
+    ]
     if exclude_penalty_tokens is not None:
-        special_tokens.extend(exclude_penalty_tokens)
+        special_tokens.extend(t for t in exclude_penalty_tokens if t is not None)
     special_tokens = list(set(special_tokens))
 
-    # 确保输入维度是 [Batch, Seq]
+    # 确保输入维度是 [Batch, Seq] 且位于目标 device
     if tokens.dim() == 1:
         tokens = tokens.unsqueeze(0)
+    if tokens.shape[1] == 0:
+        raise ValueError("generate requires non-empty prompt tokens (seq_len > 0)")
+    tokens = tokens.to(device=device, dtype=torch.long)
 
     assert tokens.shape[0] == 1
 
+    suppress_tokens = _append_vlm_image_suppress_token(model, suppress_tokens)
+
     if isinstance(model, VlmModel):
-        tokens, _ = batch_repeat_image_tok(tokens, tokens_per_image)
+        vlm_image_tok = _resolve_vlm_image_tok(model)
+        tokens, _ = batch_repeat_image_tok(tokens, tokens_per_image, image_tok=vlm_image_tok)
 
     pad_token_id = TrainerTools().tokenizer.pad
+    end_token_id = TrainerTools().tokenizer.end
+    fill_pad_id = pad_token_id if pad_token_id is not None else (end_token_id if end_token_id is not None else 0)
     attention_mask = build_left_pad_attention_mask(tokens, pad_token_id).to(device=device, dtype=torch.long)
     prompt_position_ids = calc_position_ids(attention_mask)
 
@@ -212,7 +268,7 @@ def _generate(
     # 提前分配流式生成的全局大 Buffer
     full_sequence_buffer = torch.full(
         (batch_size, prompt_len + max_new_tokens),
-        pad_token_id,
+        fill_pad_id,
         dtype=torch.long,
         device=device
     )
@@ -225,6 +281,7 @@ def _generate(
     )
     full_attention_mask[:, :prompt_len] = attention_mask
 
+    gen_device_type = _resolve_device_type(device)
     current_tokens = tokens
     actual_gen_len = 0
 
@@ -234,21 +291,23 @@ def _generate(
             current_attention_mask = full_attention_mask[:, :prompt_len + i]
             current_position_ids = prompt_position_ids if i == 0 else (prompt_position_ids[:, -1:] + i)
 
-            with autocast(TrainerTools().parallel.device_type):
-                result = model(
-                    current_tokens,
-                    attention_mask=current_attention_mask,
-                    position_ids=current_position_ids,
-                    past_key_values=kv_cache,
-                    use_cache=True,
-                    pixel_values=pixel_values if i == 0 else None
-                )
+            forward_kwargs = {
+                'attention_mask': current_attention_mask,
+                'position_ids': current_position_ids,
+                'past_key_values': kv_cache,
+                'use_cache': True,
+                'pixel_values': pixel_values if i == 0 else None,
+            }
+            if isinstance(model, LlmModel):
+                forward_kwargs['logits_to_keep'] = 1
 
+            with autocast(gen_device_type):
+                result = model(current_tokens, **forward_kwargs)
                 # logits (batch, seq_len, vocab_size)
                 logits = result['logits']
 
-            # (batch, vocab_size)
-            logits = logits[:, -1, :]
+            # (batch, vocab_size)，升至 FP32 避免半精度下温度缩放/重复惩罚溢出为 +inf
+            logits = logits[:, -1, :].float()
 
             # 抑制特殊token输出
             if suppress_tokens and len(suppress_tokens) != 0:
@@ -264,16 +323,19 @@ def _generate(
                     exclude_tokens=special_tokens
                 )
 
-            multinomial = False
-            if temperature and temperature > 0:
-                multinomial = True
-                logits = _temperature_warper(logits, temperature)
+            has_temp = (temperature is not None and temperature > 0)
+            has_top_k = (top_k is not None and top_k > 0)
+            has_top_p = (top_p is not None and 0 < top_p < 1)
+            multinomial = (temperature != 0) and (has_temp or has_top_k or has_top_p)
+            if multinomial:
+                if has_temp:
+                    logits = _temperature_warper(logits, temperature)
 
-            if top_k and top_k != 0:
-                logits = _top_k_warper(logits, top_k,)
+                if has_top_k:
+                    logits = _top_k_warper(logits, top_k)
 
-            if top_p and 0 < top_p <= 1:
-                logits = _top_p_warper(logits, top_p)
+                if top_p is not None and 0 < top_p <= 1:
+                    logits = _top_p_warper(logits, top_p)
 
             if multinomial:
                 prob = logits.float().softmax(dim=-1)
@@ -314,7 +376,7 @@ def _streaming_generate(
         suppress_tokens: Optional[List[int]] = None,
         device: Union[str, torch.device, int] = None
 ):
-    device = TrainerTools().parallel.device if not device else device
+    device = TrainerTools().parallel.device if (device is None or (isinstance(device, str) and not device)) else device
 
     if isinstance(prompt, torch.Tensor):
         encoded_tokens = prompt.to(device)
@@ -440,8 +502,14 @@ def batch_generate(
         return_logits: bool = False,
         auto_prefix_cache: bool = False
 ):
+    if temperature is not None and temperature < 0:
+        raise ValueError(f"temperature must be >= 0, got {temperature}")
+    if max_new_tokens < 0:
+        raise ValueError(f"max_new_tokens must be >= 0, got {max_new_tokens}")
+
     end_token = TrainerTools().tokenizer.end
     pad_token_id = TrainerTools().tokenizer.pad
+    fill_pad_id = pad_token_id if pad_token_id is not None else (end_token if end_token is not None else 0)
 
     if suppress_pad_token and pad_token_id is not None and pad_token_id != end_token:
         if suppress_tokens is None:
@@ -449,19 +517,36 @@ def batch_generate(
         elif pad_token_id not in suppress_tokens:
             suppress_tokens = list(suppress_tokens) + [pad_token_id]
 
-    special_tokens = list(TrainerTools().tokenizer.get_special_tokens_dict().values())
+    suppress_tokens = _append_vlm_image_suppress_token(model, suppress_tokens)
+
+    special_tokens = [
+        t for t in TrainerTools().tokenizer.get_special_tokens_dict().values()
+        if t is not None
+    ]
     if exclude_penalty_tokens is not None:
-        special_tokens.extend(exclude_penalty_tokens)
+        special_tokens.extend(t for t in exclude_penalty_tokens if t is not None)
     special_tokens = list(set(special_tokens))
 
-    if isinstance(model, VlmModel):
-        tokens, attention_mask = batch_repeat_image_tok(tokens, tokens_per_image, attention_mask)
-
-    if pixel_values is not None:
-        pixel_values = pixel_values.to(device)
+    if tokens.dim() == 1:
+        tokens = tokens.unsqueeze(0)
+        if attention_mask.dim() == 1:
+            attention_mask = attention_mask.unsqueeze(0)
+    if tokens.shape[1] == 0:
+        raise ValueError("batch_generate requires non-empty prompt tokens (seq_len > 0)")
 
     if tokens.dtype != torch.long:
         tokens = tokens.long()
+    tokens = tokens.to(device)
+    attention_mask = attention_mask.to(device)
+
+    if isinstance(model, VlmModel):
+        vlm_image_tok = _resolve_vlm_image_tok(model)
+        tokens, attention_mask = batch_repeat_image_tok(
+            tokens, tokens_per_image, attention_mask, image_tok=vlm_image_tok
+        )
+
+    if pixel_values is not None:
+        pixel_values = pixel_values.to(device)
 
     orig_tokens = tokens.clone()
     full_attention_mask = attention_mask.clone()
@@ -475,7 +560,7 @@ def batch_generate(
     group_size = 1
     if pixel_values is None and batch_size > 1:
         for i in range(1, batch_size):
-            if torch.equal(orig_tokens[0], orig_tokens[i]):
+            if torch.equal(orig_tokens[0], orig_tokens[i]) and torch.equal(full_attention_mask[0], full_attention_mask[i]):
                 group_size += 1
             else:
                 break
@@ -484,7 +569,11 @@ def batch_generate(
             group_size = 1
         elif group_size > 1:
             unique_t = orig_tokens[::group_size]
-            if not torch.equal(unique_t.repeat_interleave(group_size, dim=0), orig_tokens):
+            unique_m = full_attention_mask[::group_size]
+            if not (
+                torch.equal(unique_t.repeat_interleave(group_size, dim=0), orig_tokens)
+                and torch.equal(unique_m.repeat_interleave(group_size, dim=0), full_attention_mask)
+            ):
                 group_size = 1
 
     # Prompt Length + Max Generation Length
@@ -494,7 +583,7 @@ def batch_generate(
     # 直接分配一个涵盖 全局 (Prompt + Generate) 的终极 Buffer
     full_sequence_buffer = torch.full(
         (batch_size, prompt_len + max_new_tokens),
-        pad_token_id,
+        fill_pad_id,
         dtype=torch.long,
         device=device
     )
@@ -510,10 +599,11 @@ def batch_generate(
     full_attention_mask_buffer[:, :prompt_len] = attention_mask
     done = torch.zeros(batch_size, dtype=torch.bool, device=device)
 
+    gen_device_type = _resolve_device_type(device)
     prefilled_len = 0
-    has_left_padding = (full_attention_mask_buffer[:, 0] == 0).any().item()
+    has_prompt_padding = (full_attention_mask_buffer[:, :prompt_len] == 0).any().item()
 
-    if auto_prefix_cache and (not has_left_padding) and pixel_values is None and batch_size > 1:
+    if auto_prefix_cache and max_new_tokens > 0 and (not has_prompt_padding) and pixel_values is None and batch_size > 1:
         common_len = _find_longest_common_prefix(orig_tokens)
         common_len = min(common_len, prompt_len - 1)
 
@@ -522,21 +612,23 @@ def batch_generate(
             prefix_mask = full_attention_mask_buffer[0:1, :common_len]
             prefix_pos = position_ids[0:1, :common_len]
 
-            with torch.inference_mode(), autocast(TrainerTools().parallel.device_type):
-                model(
-                    prefix_tokens,
-                    attention_mask=prefix_mask,
-                    position_ids=prefix_pos,
-                    past_key_values=kv_cache,
-                    use_cache=True,
-                    pixel_values=None
-                )
+            prefix_kwargs = {
+                'attention_mask': prefix_mask,
+                'position_ids': prefix_pos,
+                'past_key_values': kv_cache,
+                'use_cache': True,
+                'pixel_values': None,
+            }
+            if isinstance(model, LlmModel):
+                prefix_kwargs['return_logits'] = False
+            with torch.inference_mode(), autocast(gen_device_type):
+                model(prefix_tokens, **prefix_kwargs)
             prefilled_len = common_len
 
     current_tokens = tokens
     padded_logits = None
     actual_gen_len = 0
-    pad_token_tensor = torch.tensor(pad_token_id, device=device, dtype=torch.long)
+    pad_token_tensor = torch.tensor(fill_pad_id, device=device, dtype=torch.long)
 
     with torch.inference_mode():
         for i in range(max_new_tokens):
@@ -552,31 +644,37 @@ def batch_generate(
                 current_attention_mask = full_attention_mask_buffer[:, :prompt_len + i]
                 current_position_ids = (current_attention_mask.sum(dim=-1, keepdim=True).long() - 1).clamp(min=0)
 
-            with autocast(TrainerTools().parallel.device_type):
+            is_llm_model = isinstance(model, LlmModel)
+            with autocast(gen_device_type):
                 if i == 0 and group_size > 1:
                     unique_tokens = current_tokens[::group_size]
                     unique_attention_mask = current_attention_mask[::group_size]
                     unique_position_ids = current_position_ids[::group_size]
 
-                    result = model(
-                        unique_tokens,
-                        attention_mask=unique_attention_mask,
-                        position_ids=unique_position_ids,
-                        past_key_values=kv_cache,
-                        use_cache=True,
-                        pixel_values=None
-                    )
+                    step_kwargs = {
+                        'attention_mask': unique_attention_mask,
+                        'position_ids': unique_position_ids,
+                        'past_key_values': kv_cache,
+                        'use_cache': True,
+                        'pixel_values': None,
+                    }
+                    if is_llm_model:
+                        step_kwargs['logits_to_keep'] = 1
 
-                    logits = result['logits'].repeat_interleave(group_size, dim=0)
+                    result = model(unique_tokens, **step_kwargs)
+                    logits = result['logits'][:, -1:, :].repeat_interleave(group_size, dim=0)
                 else:
-                    result = model(
-                        current_tokens,
-                        attention_mask=current_attention_mask,
-                        position_ids=current_position_ids,
-                        past_key_values=kv_cache,
-                        use_cache=True,
-                        pixel_values=pixel_values if i == 0 else None
-                    )
+                    step_kwargs = {
+                        'attention_mask': current_attention_mask,
+                        'position_ids': current_position_ids,
+                        'past_key_values': kv_cache,
+                        'use_cache': True,
+                        'pixel_values': pixel_values if i == 0 else None,
+                    }
+                    if is_llm_model:
+                        step_kwargs['logits_to_keep'] = 1
+
+                    result = model(current_tokens, **step_kwargs)
                     logits = result['logits']
 
             logits = logits[:, -1, :]
@@ -591,6 +689,9 @@ def batch_generate(
                     )
                 padded_logits[:, i, :] = logits
 
+            # 升至 FP32 再进入采样 warper，避免半精度下温度缩放/重复惩罚溢出为 +inf
+            logits = logits.float()
+
             if suppress_tokens:
                 logits = _suppress_warper(logits, suppress_tokens)
 
@@ -603,21 +704,33 @@ def batch_generate(
                     exclude_tokens=special_tokens
                 )
 
-            multinomial = False
-            if temperature and temperature > 0:
-                multinomial = True
-                logits = _temperature_warper(logits, temperature)
+            has_temp = (temperature is not None and temperature > 0)
+            has_top_k = (top_k is not None and top_k > 0)
+            has_top_p = (top_p is not None and 0 < top_p < 1)
+            multinomial = (temperature != 0) and (has_temp or has_top_k or has_top_p)
+            if multinomial:
+                if has_temp:
+                    logits = _temperature_warper(logits, temperature)
 
-            if top_k and top_k != 0:
-                logits = _top_k_warper(logits, top_k)
+                if has_top_k:
+                    logits = _top_k_warper(logits, top_k)
 
-            if top_p and 0 < top_p <= 1:
-                logits = _top_p_warper(logits, top_p)
+                if top_p is not None and 0 < top_p <= 1:
+                    logits = _top_p_warper(logits, top_p)
 
             if multinomial:
                 prob = logits.float().softmax(dim=-1)
-                if torch.isnan(prob).any():
-                    next_token_active = logits.argmax(dim=-1, keepdim=True)
+                nan_rows = torch.isnan(prob).any(dim=-1)
+                if nan_rows.any():
+                    greedy_tokens = logits.argmax(dim=-1, keepdim=True)
+                    if nan_rows.all():
+                        next_token_active = greedy_tokens
+                    else:
+                        safe_prob = prob.clone()
+                        safe_prob[nan_rows] = 0.0
+                        safe_prob[nan_rows, 0] = 1.0
+                        sampled_tokens = torch.multinomial(safe_prob, num_samples=1)
+                        next_token_active = torch.where(nan_rows.unsqueeze(-1), greedy_tokens, sampled_tokens)
                 else:
                     next_token_active = torch.multinomial(prob, num_samples=1)
             else:
@@ -635,8 +748,9 @@ def batch_generate(
             new_mask = (~done).long().to(full_attention_mask_buffer.dtype)
             full_attention_mask_buffer[:, prompt_len + i] = new_mask
 
-            new_done = (next_token.squeeze(-1) == end_token)
-            done = done | new_done
+            if end_token is not None:
+                new_done = (next_token.squeeze(-1) == end_token)
+                done = done | new_done
 
     final_full_sequences = full_sequence_buffer[:, :prompt_len + actual_gen_len]
 

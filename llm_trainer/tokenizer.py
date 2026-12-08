@@ -76,7 +76,9 @@ class Tokenizer:
 
     def batch_decode(self, tokens: Union[torch.Tensor, List[int], List[List[int]], List[torch.Tensor]]) -> List[str]:
         if isinstance(tokens, torch.Tensor):
-            if tokens.dim() == 1:
+            if tokens.dim() == 0:
+                tokens = tokens.view(1, 1)
+            elif tokens.dim() == 1:
                 tokens = tokens.unsqueeze(0)
             tokens = tokens.cpu().tolist()
         elif isinstance(tokens, list) and len(tokens) > 0:
@@ -115,7 +117,9 @@ class Tokenizer:
         for conversation in conversations:
             role = conversation['role']
             if role in support_roles:
-                content = conversation.get('content', '')
+                content = conversation.get('content')
+                if content is None:
+                    content = ''
 
                 # 处理 tool / tool_response 角色 (放入 <user><tool_response>...</tool_response></s>)
                 if role in ('tool', 'tool_response'):
@@ -139,13 +143,18 @@ class Tokenizer:
                                 and content
                                 and not content.startswith(self.text_tool_call_start)
                                 and not content.startswith(self.text_answer_start)
+                                and not content.startswith(self.text_think_start)
                         ):
                             body = f"{self.text_answer_start}{content}{self.text_answer_end}"
                         else:
                             body = content
 
                     if 'think' in conversation and conversation['think']:
-                        body = f"{self.text_think_start}{conversation['think']}{self.text_think_end}{body}"
+                        think_str = conversation['think']
+                        if think_str.startswith(self.text_think_start):
+                            body = f"{think_str}{body}"
+                        else:
+                            body = f"{self.text_think_start}{think_str}{self.text_think_end}{body}"
 
                     chat_template = f"{chat_template}{support_roles[role]}{body}{self.text_end}"
                 else:

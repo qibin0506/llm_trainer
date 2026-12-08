@@ -18,8 +18,10 @@ from .utils import (
     build_left_pad_attention_mask
 )
 from .scheduler import LRScheduler, WarmupCosineAnnealingLRScheduler, NoneLRScheduler
+from .checkpoint import preserve_rng_state
 from .partition_utils import zero3_trace_guard
 from .muon import MuonWithAdamW, _get_ds_muon
+from .loss import _get_global_valid_token_denom
 from .ppo_trainer import PPOTrainer, ValueModel
 
 
@@ -52,13 +54,15 @@ class PPOValueWarmupTrainer(PPOTrainer):
     ):
         self.max_warmup_steps = max_warmup_steps
         self.bootstrap_truncated = bootstrap_truncated
+        self._logged_warmup_stop = False
         super().__init__(
             train_config=train_config,
             reward_func=reward_func,
             generation_service=generation_service,
             eval_prompts=[]
         )
-        self.policy_model = self._init_policy_model()
+        with preserve_rng_state():
+            self.policy_model = self._init_policy_model()
 
     def _init_ref_model(self):
         # 预热阶段仅拟合价值函数，策略不更新，完全不需要 Reference 模型计算 KL 惩罚，
@@ -89,11 +93,16 @@ class PPOValueWarmupTrainer(PPOTrainer):
 
         if self.is_ds and ds_config:
             value_optim_config = self.ppo_config.value_optim_config or self.train_config.optim_config
+            effective_optim_type = (
+                'adam'
+                if (value_optim_config.optim_type == 'muon' and self.ppo_config.freeze_value_backbone)
+                else value_optim_config.optim_type
+            )
             parallel_kwargs = _build_deepspeed_kwargs(
                 ds_config,
                 self.gradient_accumulation_steps,
                 self.ppo_config.ppo_batch_size,
-                value_optim_config.optim_type,
+                effective_optim_type,
                 gradient_clipping=self.train_config.gradient_clipping
             )
 
@@ -156,10 +165,14 @@ class PPOValueWarmupTrainer(PPOTrainer):
 
     def _config_optim(self, model, initial_lr):
         value_config = self.ppo_config.value_optim_config if self.ppo_config.value_optim_config else self.train_config.optim_config
+        if value_config.optim_type not in ('adam', 'lion', 'muon'):
+            raise ValueError(
+                f"Unsupported value optim_type '{value_config.optim_type}'. Expected one of ('adam', 'lion', 'muon')."
+            )
         optim_cls = self._get_optim_cls(value_config)
         param_data = self._build_optimizer_param_groups(model, value_config, name_prefix="value")
 
-        if param_data["type"] == "muon":
+        if param_data["type"] == "muon" and len(param_data["muon_groups"]) > 0:
             muon_groups = param_data["muon_groups"]
             adamw_groups = param_data["adamw_groups"]
             all_groups = muon_groups + adamw_groups
@@ -167,7 +180,7 @@ class PPOValueWarmupTrainer(PPOTrainer):
             if muon_wd is None:
                 muon_wd = value_config.weight_decay if value_config.weight_decay is not None else 0.01
 
-            if self.is_ds:
+            if self._use_ds_zero_muon():
                 self._warn_ds_muon_unsupported_options(value_config)
                 unified_momentum = value_config.muon_momentum if value_config.muon_momentum is not None else 0.95
                 for group in muon_groups:
@@ -177,6 +190,8 @@ class PPOValueWarmupTrainer(PPOTrainer):
                 if ds_muon is None:
                     raise RuntimeError('Current DeepSpeed version does not support Muon optimizer.')
                 return ds_muon
+
+            self._validate_ds_zero0_muon_compat()
 
             return MuonWithAdamW(
                 muon_params=muon_groups,
@@ -192,7 +207,7 @@ class PPOValueWarmupTrainer(PPOTrainer):
                 adamw_cls=optim_cls
             )
         else:
-            all_groups = param_data["groups"]
+            all_groups = param_data["adamw_groups"] if param_data["type"] == "muon" else param_data["groups"]
             default_betas = value_config.betas if value_config.betas else ((0.95, 0.98) if value_config.optim_type == 'lion' else (0.9, 0.999))
             default_weight_decay = value_config.weight_decay if value_config.weight_decay is not None else (0.015 if value_config.optim_type == 'lion' else 0.01)
 
@@ -233,7 +248,8 @@ class PPOValueWarmupTrainer(PPOTrainer):
                 max_lr=max_lr,
                 cosine_annealing_period=cosine_annealing_period,
                 cosine_annealing_period_mul=cosine_annealing_period_mul,
-                need_log=TrainerTools().parallel.is_main_process
+                need_log=TrainerTools().parallel.is_main_process,
+                log_initial=False
             )
         else:
             return NoneLRScheduler(real_initial_lr)
@@ -256,7 +272,7 @@ class PPOValueWarmupTrainer(PPOTrainer):
         def _step_forward(inp_ids, att_mask):
             guard = zero3_trace_guard(model) if is_no_grad else nullcontext()
             with guard:
-                pos_ids = calc_position_ids(att_mask)
+                pos_ids = calc_position_ids(att_mask) if att_mask is not None else None
                 values, _ = model(inp_ids, attention_mask=att_mask, position_ids=pos_ids)
                 return values
 
@@ -279,7 +295,11 @@ class PPOValueWarmupTrainer(PPOTrainer):
             completion_ids: torch.Tensor,
             loss_mask: torch.Tensor,
             can_skip_policy: bool
-    ) -> Tuple[Optional[torch.Tensor], torch.Tensor, Optional[torch.Tensor]]:
+    ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
+        # 默认纯 Monte Carlo 回报 (bootstrap_truncated=False) 下不需要 old_values，直接跳过无用的 ValueModel 前向
+        if not self.bootstrap_truncated:
+            return None, None, None
+
         eval_batch_size = self.rollout_eval_batch_size
         orig_training = self.train_model.training
         self.train_model.eval()
@@ -300,13 +320,13 @@ class PPOValueWarmupTrainer(PPOTrainer):
         pred_values = pred_values.float()
         target_returns = target_returns.float()
         if self.ppo_config.value_loss_type == 'huber':
-            return F.smooth_l1_loss(pred_values, target_returns, reduction='none', beta=self.ppo_config.huber_delta)
+            return F.huber_loss(pred_values, target_returns, reduction='none', delta=self.ppo_config.huber_delta)
         return 0.5 * ((pred_values - target_returns) ** 2)
 
     def _learning_phase(self, rollout_data: dict) -> dict:
         prompt_ids: torch.Tensor = rollout_data['prompt_ids']
         completion_ids: torch.Tensor = rollout_data['completion_ids']
-        old_values: torch.Tensor = rollout_data['values']
+        old_values: Optional[torch.Tensor] = rollout_data['values']
         rewards: torch.Tensor = rollout_data['rewards']
         dones: torch.Tensor = rollout_data['dones']
 
@@ -316,23 +336,28 @@ class PPOValueWarmupTrainer(PPOTrainer):
         batch_size = prompt_ids.shape[0]
         comp_len = completion_ids.shape[1]
 
-        comp_values = old_values[:, -(comp_len + 1):]
-        next_state_values = comp_values[:, 1:]
-
-        last_token_indices = rollout_data['last_token_indices'].clamp(min=0)
-        valid_indices_mask = rollout_data['valid_indices_mask']
-        batch_range = rollout_data['batch_range']
-        last_values = torch.zeros(batch_size, device=prompt_ids.device, dtype=old_values.dtype)
-
-        if valid_indices_mask.any():
-            last_values[valid_indices_mask] = next_state_values[
-                batch_range[valid_indices_mask], last_token_indices[valid_indices_mask]
-            ]
-
         # 核心：预热阶段采用无偏差的纯 Monte Carlo 折现累积回报（Reward-to-Go）
         # 彻底消除未初始化的随机 Critic (last_values) 对目标回报的污染与漂移
         gamma = self.ppo_config.gamma
-        if self.bootstrap_truncated:
+        if self.bootstrap_truncated and old_values is not None:
+            comp_values = old_values[:, -(comp_len + 1):]
+            next_state_values = comp_values[:, 1:]
+
+            comp_indices = torch.where(
+                completion_pad_mask,
+                torch.arange(comp_len, device=prompt_ids.device).unsqueeze(0),
+                torch.tensor(-1, device=prompt_ids.device),
+            )
+            last_comp_indices = comp_indices.max(dim=1).values.clamp(min=0)
+            valid_indices_mask = rollout_data['valid_indices_mask']
+            batch_range = rollout_data['batch_range']
+            last_values = torch.zeros(batch_size, device=prompt_ids.device, dtype=old_values.dtype)
+
+            if valid_indices_mask.any():
+                last_values[valid_indices_mask] = next_state_values[
+                    batch_range[valid_indices_mask], last_comp_indices[valid_indices_mask]
+                ]
+
             # 若显式开启截断样本 bootstrap，采用安全截断保护防止随机初值剧烈扰动
             clamped_last_values = last_values.to(dtype=torch.float32).clamp(min=-10.0, max=10.0)
             bootstrap_ret = torch.where(
@@ -348,17 +373,21 @@ class PPOValueWarmupTrainer(PPOTrainer):
         has_next_act = torch.zeros(batch_size, device=rewards.device, dtype=torch.bool)
         returns = torch.zeros_like(rewards)
 
+        zeros_f32 = torch.zeros(batch_size, device=rewards.device, dtype=torch.float32)
         for t in reversed(range(comp_len)):
             is_act = loss_mask[:, t]
             next_val = torch.where(has_next_act, next_ret, bootstrap_ret)
             ret = rewards[:, t] + gamma * next_val
 
-            returns[:, t] = torch.where(is_act, ret, 0.0)
+            returns[:, t] = torch.where(is_act, ret, zeros_f32)
             next_ret = torch.where(is_act, ret, next_ret)
             has_next_act = has_next_act | is_act
 
         input_ids = torch.cat((prompt_ids, completion_ids), dim=1)
-        prompt_masks = build_left_pad_attention_mask(prompt_ids, TrainerTools().tokenizer.pad).bool()
+        prompt_masks = rollout_data.get('prompt_masks', None)
+        if prompt_masks is None:
+            pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
+            prompt_masks = build_left_pad_attention_mask(prompt_ids, pad_token_id).bool()
         attention_mask = torch.cat((prompt_masks, completion_pad_mask), dim=1)
 
         warmup_stats = {
@@ -368,8 +397,11 @@ class PPOValueWarmupTrainer(PPOTrainer):
 
         ppo_batch_size = self.ppo_config.ppo_batch_size
         total_micro_batches_processed = 0
+        reached_warmup_cap = False
 
         for _ in range(self.ppo_config.ppo_epochs):
+            if reached_warmup_cap:
+                break
             indices = torch.randperm(batch_size, device=TrainerTools().parallel.device)
             micro_batch_idx = 0
 
@@ -392,16 +424,30 @@ class PPOValueWarmupTrainer(PPOTrainer):
                     current_values = current_values_full[:, -(mb_comp_len + 1): -1]
 
                     # 预热阶段不使用 value clipping（防止截断从 0 到真实奖励尺度的更新梯度）
-                    vf_loss = self._compute_elementwise_loss(current_values, mb_returns)
-                    value_loss = (vf_loss * mb_loss_mask).sum() / mb_loss_mask.sum().clamp(min=1.0)
+                    # 先用 torch.where 屏蔽非动作位置，避免混合精度下非动作位 Inf/NaN * 0.0 污染梯度
+                    mask_bool = mb_loss_mask.bool()
+                    mask_denom = mask_bool.float().sum().clamp(min=1.0)
+                    safe_values = torch.where(
+                        mask_bool,
+                        current_values.float(),
+                        torch.zeros_like(current_values, dtype=torch.float32),
+                    )
+                    safe_returns = torch.where(
+                        mask_bool,
+                        mb_returns.float(),
+                        torch.zeros_like(mb_returns, dtype=torch.float32),
+                    )
+                    vf_loss = self._compute_elementwise_loss(safe_values, safe_returns)
+                    value_denom = _get_global_valid_token_denom(mask_bool.float().sum())
+                    value_loss = torch.where(mask_bool, vf_loss, torch.zeros_like(vf_loss)).sum() / value_denom
                     # 预热阶段无需乘 vf_coef，保持优化器真实学习率步长
                     total_loss = value_loss
                     if value_aux_loss is not None:
                         total_loss = total_loss + value_aux_loss.to(total_loss.dtype)
 
                 with torch.no_grad():
-                    value_mean = (current_values * mb_loss_mask).sum() / mb_loss_mask.sum().clamp(min=1.0)
-                    return_mean = (mb_returns * mb_loss_mask).sum() / mb_loss_mask.sum().clamp(min=1.0)
+                    value_mean = safe_values.detach().sum() / mask_denom
+                    return_mean = safe_returns.sum() / mask_denom
                     value_error = value_mean - return_mean
                     completion_len = mb_loss_mask.sum(dim=-1).float().mean()
 
@@ -441,6 +487,11 @@ class PPOValueWarmupTrainer(PPOTrainer):
 
                 if need_update_step:
                     self._update_step(is_last_step=is_last_mini_batch)
+                    if self._should_stop_training():
+                        if not is_last_mini_batch:
+                            self._reset_ds_gradient_accumulation_boundary()
+                        reached_warmup_cap = True
+                        break
 
         if total_micro_batches_processed > 0:
             for key in warmup_stats:
@@ -468,12 +519,9 @@ class PPOValueWarmupTrainer(PPOTrainer):
             train_stats['completion_len'],
         ], device=TrainerTools().parallel.device)
 
-        if TrainerTools().parallel.parallel_train:
-            if TrainerTools().parallel.device_type == 'mlu':
-                dist.all_reduce(stats_tensor, op=dist.ReduceOp.SUM)
-                stats_tensor.div_(TrainerTools().parallel.world_size)
-            else:
-                dist.all_reduce(stats_tensor, dist.ReduceOp.AVG)
+        if TrainerTools().parallel.parallel_train and dist.is_available() and dist.is_initialized():
+            dist.all_reduce(stats_tensor, op=dist.ReduceOp.SUM)
+            stats_tensor.div_(TrainerTools().parallel.world_size)
 
         cur_val_lr = self.lr_scheduler.cur_lr
         log_keys = {
@@ -506,9 +554,13 @@ class PPOValueWarmupTrainer(PPOTrainer):
         else:
             stop = local_stop
 
-        if stop and TrainerTools().parallel.is_main_process:
+        if stop and not self._logged_warmup_stop and TrainerTools().parallel.is_main_process:
+            self._logged_warmup_stop = True
             Logger.std_log(
                 f"[PPOValueWarmupTrainer] Reached target warmup steps ({self.total_steps}/{self.max_warmup_steps}). "
                 f"Value warmup target achieved!"
             )
         return stop
+
+    def train(self, destroy_parallel: bool = False):
+        return super().train(destroy_parallel=destroy_parallel)

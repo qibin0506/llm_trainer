@@ -2,9 +2,10 @@ from typing import Optional
 import itertools
 import functools
 import types
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from .tools import TrainerTools
@@ -15,7 +16,7 @@ from .loss import ChunkedLMLoss, ChunkedLogProb
 @contextmanager
 def unwrap_model_for_generation(model: nn.Module):
     unwrapped_model = unwrap_model(model)
-    is_gradient_checkpointing = unwrapped_model.is_gradient_checkpointing
+    is_gradient_checkpointing = getattr(unwrapped_model, 'is_gradient_checkpointing', False)
 
     if is_gradient_checkpointing:
         unwrapped_model.gradient_checkpointing_disable()
@@ -23,15 +24,29 @@ def unwrap_model_for_generation(model: nn.Module):
     try:
         if isinstance(TrainerTools().parallel, DsParallel):
             import deepspeed
-            assert isinstance(model, deepspeed.DeepSpeedEngine)
-
-            if model.zero_optimization_stage() == 3:
-                with deepspeed.zero.GatheredParameters(model.parameters()):
-                    _remove_hooks(model)
+            if isinstance(model, deepspeed.DeepSpeedEngine) and model.zero_optimization_stage() == 3:
+                optimizer_offload = _get_zero3_param_offload(model)
+                depth_holder = optimizer_offload if optimizer_offload is not None else model
+                depth = getattr(depth_holder, "_unwrap_gen_depth", 0)
+                # DeepSpeed >= 0.20 禁止对已 gather 的参数嵌套进入 GatheredParameters，
+                # 重入时外层上下文已完成 gather 且已移除 ZeRO-3 hooks，直接使用 nullcontext 即可
+                gather_ctx = (
+                    deepspeed.zero.GatheredParameters(model.parameters())
+                    if depth == 0
+                    else nullcontext()
+                )
+                with gather_ctx:
                     try:
+                        depth_holder._unwrap_gen_depth = depth + 1
+                        if depth == 0:
+                            _remove_hooks(model)
                         yield unwrap_model(model)
                     finally:
-                        _add_hooks(model)
+                        depth_holder._unwrap_gen_depth = max(
+                            0, getattr(depth_holder, "_unwrap_gen_depth", 1) - 1
+                        )
+                        if depth_holder._unwrap_gen_depth == 0:
+                            _add_hooks(model)
             else:
                 yield unwrapped_model
         else:
@@ -50,7 +65,7 @@ def zero3_trace_guard(model: nn.Module):
     非 ZeRO-3 环境下直接透传，零开销。
     """
     unwrapped = unwrap_model(model)
-    was_gradient_checkpointing = unwrapped.is_gradient_checkpointing
+    was_gradient_checkpointing = getattr(unwrapped, 'is_gradient_checkpointing', False)
 
     if was_gradient_checkpointing:
         unwrapped.gradient_checkpointing_disable()
@@ -77,6 +92,8 @@ def sync_model_state_dict(
 
     from_model = unwrap_model(_from)
     to_model = unwrap_model(_to)
+    if from_model is to_model:
+        return
 
     is_from_zero3 = any(hasattr(p, "ds_id") for p in from_model.parameters())
     is_to_zero3 = any(hasattr(p, "ds_id") for p in to_model.parameters())
@@ -89,11 +106,13 @@ def sync_model_state_dict(
             is_to_zero3 = True
 
     def _apply_mixup(p_from: torch.Tensor, p_to: torch.Tensor):
-        copy_tensor = p_from.to(device=p_to.device, dtype=p_to.dtype)
         if mixup_alpha == 1.0 or not p_to.is_floating_point():
-            p_to.copy_(copy_tensor)
+            p_to.copy_(p_from.to(device=p_to.device, dtype=p_to.dtype))
         else:
-            p_to.mul_(1.0 - mixup_alpha).add_(copy_tensor, alpha=mixup_alpha)
+            blended = p_to.float().mul_(1.0 - mixup_alpha).add_(
+                p_from.to(device=p_to.device, dtype=torch.float32), alpha=mixup_alpha
+            )
+            p_to.copy_(blended.to(dtype=p_to.dtype))
 
     with torch.no_grad():
         from_buffers = dict(from_model.named_buffers())
@@ -101,7 +120,7 @@ def sync_model_state_dict(
             if name in from_buffers:
                 _apply_mixup(from_buffers[name], buf_to)
 
-        from_params = dict(from_model.named_parameters())
+        from_params = dict(from_model.named_parameters(remove_duplicate=False))
 
         chunk_p_from = []
         chunk_p_to = []
@@ -111,6 +130,21 @@ def sync_model_state_dict(
             if not p_from_list:
                 return
 
+            def _broadcast_non_zero3_targets():
+                if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
+                    for pt in p_to_list:
+                        if not hasattr(pt, 'ds_id'):
+                            orig_dtype = pt.dtype
+                            if orig_dtype == torch.bool:
+                                comm_dtype = torch.uint8
+                            elif orig_dtype == torch.bfloat16 and dist.get_backend() == 'gloo':
+                                comm_dtype = torch.float32
+                            else:
+                                comm_dtype = orig_dtype
+                            tmp_tensor = pt.data.to(device=TrainerTools().parallel.device, dtype=comm_dtype).contiguous()
+                            dist.broadcast(tmp_tensor, src=0)
+                            pt.data.copy_(tmp_tensor.to(device=pt.device, dtype=orig_dtype, non_blocking=False))
+
             if is_from_zero3 and is_to_zero3:
                 import deepspeed
                 with deepspeed.zero.GatheredParameters(p_from_list, modifier_rank=None):
@@ -118,6 +152,7 @@ def sync_model_state_dict(
                         if TrainerTools().parallel.is_main_process:
                             for pf, pt in zip(p_from_list, p_to_list):
                                 _apply_mixup(pf, pt)
+                _broadcast_non_zero3_targets()
             elif is_from_zero3 and not is_to_zero3:
                 import deepspeed
                 with deepspeed.zero.GatheredParameters(p_from_list, modifier_rank=None):
@@ -129,6 +164,7 @@ def sync_model_state_dict(
                     if TrainerTools().parallel.is_main_process:
                         for pf, pt in zip(p_from_list, p_to_list):
                             _apply_mixup(pf, pt)
+                _broadcast_non_zero3_targets()
             else:
                 for pf, pt in zip(p_from_list, p_to_list):
                     _apply_mixup(pf, pt)
@@ -199,9 +235,10 @@ def _get_ds_full_state_dict_on_rank0(
     state_vars = model.module.state_dict(keep_vars=True)
 
     if TrainerTools().parallel.is_main_process:
-        for name, var in state_vars.items():
-            if not (hasattr(var, 'ds_id') or isinstance(var, torch.nn.Parameter)):
-                state_dict[name] = var.cpu().clone()
+        with torch.no_grad():
+            for name, var in state_vars.items():
+                if not (hasattr(var, 'ds_id') or isinstance(var, torch.nn.Parameter)):
+                    state_dict[name] = var.detach().cpu().clone()
 
     unique_params = []
     param_id_to_names = {}
@@ -223,9 +260,10 @@ def _get_ds_full_state_dict_on_rank0(
             return
         with deepspeed.zero.GatheredParameters(params, modifier_rank=None):
             if TrainerTools().parallel.is_main_process:
-                for p, names in zip(params, names_list):
-                    for n in names:
-                        state_dict[n] = p.cpu().clone()
+                with torch.no_grad():
+                    for p, names in zip(params, names_list):
+                        for n in names:
+                            state_dict[n] = p.detach().cpu().clone()
 
     for p in unique_params:
         chunk_params.append(p)
@@ -250,16 +288,44 @@ def _add_hooks(model: nn.Module) -> None:
     if optimizer_offload is None:
         return
 
-    import deepspeed
     if hasattr(optimizer_offload, "param_coordinator"):
         coordinator = optimizer_offload.param_coordinator
         if hasattr(coordinator, "is_invalid_trace") and not coordinator.is_invalid_trace():
             coordinator._invalidate_trace()
 
-    if hasattr(optimizer_offload, "_register_deepspeed_module"):
-        optimizer_offload._register_deepspeed_module(optimizer_offload.module)
-    elif hasattr(optimizer_offload, "_register_hooks_recursively"):
-        optimizer_offload._register_hooks_recursively(optimizer_offload.module)
+    # 仅在 _remove_hooks 移除了 fwd_pre_hook 且当前未挂载时恢复，避免重复注册或泄漏 FWD_MODULE_STACK
+    if (
+            getattr(optimizer_offload, "_removed_fwd_pre_hook", False)
+            and getattr(optimizer_offload, "fwd_pre_hook", None) is None
+            and hasattr(optimizer_offload, "get_param_coordinator")
+    ):
+        def _start_of_forward_hook(module, *args):
+            try:
+                coordinator = optimizer_offload.get_param_coordinator(training=module.training)
+            except TypeError:
+                coordinator = optimizer_offload.get_param_coordinator()
+            if coordinator is not None:
+                coordinator.reset_step()
+
+        optimizer_offload.fwd_pre_hook = optimizer_offload.module.register_forward_pre_hook(
+            _start_of_forward_hook
+        )
+        optimizer_offload._removed_fwd_pre_hook = False
+
+    has_existing_hooks = bool(getattr(optimizer_offload, "forward_hooks", None)) or bool(
+        getattr(optimizer_offload, "backward_hooks", None)
+    )
+    if not has_existing_hooks:
+        if hasattr(optimizer_offload, "_register_deepspeed_module"):
+            try:
+                optimizer_offload._register_deepspeed_module(optimizer_offload.module, count=[0])
+            except TypeError:
+                optimizer_offload._register_deepspeed_module(optimizer_offload.module)
+        elif hasattr(optimizer_offload, "_register_hooks_recursively"):
+            try:
+                optimizer_offload._register_hooks_recursively(optimizer_offload.module, count=[0])
+            except TypeError:
+                optimizer_offload._register_hooks_recursively(optimizer_offload.module)
 
 
 def _remove_hooks(model: nn.Module) -> None:
@@ -276,6 +342,17 @@ def _remove_hooks(model: nn.Module) -> None:
         hook.remove()
     for hook in getattr(optimizer_offload, "backward_hooks", []):
         hook.remove()
+
+    fwd_pre_hook = getattr(optimizer_offload, "fwd_pre_hook", None)
+    if fwd_pre_hook is not None:
+        if isinstance(fwd_pre_hook, (list, tuple)):
+            for h in fwd_pre_hook:
+                if h is not None and hasattr(h, "remove"):
+                    h.remove()
+        elif hasattr(fwd_pre_hook, "remove"):
+            fwd_pre_hook.remove()
+        optimizer_offload.fwd_pre_hook = None
+        optimizer_offload._removed_fwd_pre_hook = True
 
     optimizer_offload.forward_hooks = []
     optimizer_offload.backward_hooks = []

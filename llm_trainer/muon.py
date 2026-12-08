@@ -15,7 +15,9 @@ def _adjust_lr(lr: float, adjust_lr_fn: Optional[str], param_shape: torch.Size) 
     elif adjust_lr_fn == "match_rms_adamw":
         adjusted_ratio = 0.2 * math.sqrt(max(A, B))
     else:
-        adjusted_ratio = 1.0
+        raise ValueError(
+            f"Unsupported adjust_lr_fn='{adjust_lr_fn}'. Expected None, 'original', or 'match_rms_adamw'."
+        )
 
     return lr * adjusted_ratio
 
@@ -23,7 +25,8 @@ def _adjust_lr(lr: float, adjust_lr_fn: Optional[str], param_shape: torch.Size) 
 def _zeropower_via_newtonschulz5(
         G: torch.Tensor,
         steps: int = 5,
-        eps: float = 1e-7
+        eps: float = 1e-7,
+        use_bf16: bool = False
 ) -> torch.Tensor:
     """通过 5 阶 Newton-Schulz 迭代计算正交矩阵（极分解）"""
     assert len(G.shape) == 2, "Muon only supports 2D Matrix"
@@ -32,7 +35,7 @@ def _zeropower_via_newtonschulz5(
 
     if G.dtype == torch.bfloat16:
         X = G.clone()
-    elif is_bf16_supported(G):
+    elif use_bf16:
         X = G.bfloat16()
     else:
         X = G.float()
@@ -64,13 +67,13 @@ class MuonOptim(torch.optim.Optimizer):
             ns_steps: int = 5,
             adjust_lr_fn: Optional[str] = None
     ):
+        self._compiled_ns5 = None
         if hasattr(torch, "compile"):
             try:
-                self.zeropower_via_newtonschulz5 = torch.compile(_zeropower_via_newtonschulz5)
-            except:
-                self.zeropower_via_newtonschulz5 = _zeropower_via_newtonschulz5
-        else:
-            self.zeropower_via_newtonschulz5 = _zeropower_via_newtonschulz5
+                self._compiled_ns5 = torch.compile(_zeropower_via_newtonschulz5)
+            except Exception:
+                self._compiled_ns5 = None
+        self.zeropower_via_newtonschulz5 = self._compiled_ns5 or _zeropower_via_newtonschulz5
 
         defaults = dict(
             lr=lr,
@@ -120,7 +123,16 @@ class MuonOptim(torch.optim.Optimizer):
                 else:
                     update = buf
 
-                update = self.zeropower_via_newtonschulz5(update, steps=ns_steps)
+                use_bf16 = (update.dtype == torch.bfloat16) or is_bf16_supported(update)
+                if self._compiled_ns5 is not None:
+                    try:
+                        update = self._compiled_ns5(update, steps=ns_steps, use_bf16=use_bf16)
+                    except Exception:
+                        self._compiled_ns5 = None
+                        self.zeropower_via_newtonschulz5 = _zeropower_via_newtonschulz5
+                        update = _zeropower_via_newtonschulz5(update, steps=ns_steps, use_bf16=use_bf16)
+                else:
+                    update = _zeropower_via_newtonschulz5(update, steps=ns_steps, use_bf16=use_bf16)
                 effective_lr = _adjust_lr(lr, adjust_lr_fn, update.shape)
 
                 if weight_decay != 0.0:

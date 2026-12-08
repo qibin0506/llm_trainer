@@ -20,7 +20,7 @@ class Logger:
             os.makedirs(log_dir, exist_ok=True)
             self.log_dir = log_dir
 
-        self.flush_interval = int(os.environ.get('LOG_FLUSH_INTERVAL', '1'))
+        self.flush_interval = max(1, int(os.environ.get('LOG_FLUSH_INTERVAL', '1')))
         self.log_steps = 0
 
     @staticmethod
@@ -46,6 +46,9 @@ class Logger:
         if self.log_file:
             self.log_file.close()
             self.log_file = None
+        try:
+            atexit.unregister(self.release)
+        except Exception: ...
 
     @staticmethod
     def _build_log(msg: str):

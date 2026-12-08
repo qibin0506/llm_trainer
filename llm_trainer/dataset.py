@@ -7,7 +7,7 @@ from torch.utils.data import Dataset
 import numpy as np
 
 from .tools import TrainerTools
-from .utils import repeat_image_tok
+from .utils import repeat_image_tok, _resolve_pad_token_id
 
 
 """
@@ -39,6 +39,8 @@ class PretrainDataset(Dataset):
     ):
         super().__init__()
 
+        if block_size <= 0 or stride <= 0:
+            raise ValueError(f"block_size ({block_size}) and stride ({stride}) must be positive integers")
         self.block_size = block_size
         self.stride = stride
         self.use_mmap = False
@@ -58,8 +60,9 @@ class PretrainDataset(Dataset):
 
                     doc_tokens = TrainerTools().tokenizer.encode(json.loads(line_str)['text'])
                     if doc_tokens:
-                        if doc_tokens[-1] != TrainerTools().tokenizer.end:
-                            doc_tokens.append(TrainerTools().tokenizer.end)
+                        eos_id = TrainerTools().tokenizer.end
+                        if eos_id is not None and doc_tokens[-1] != eos_id:
+                            doc_tokens.append(eos_id)
                         tokens.extend(doc_tokens)
 
             self.input_ids = torch.tensor(tokens, dtype=torch.int32)
@@ -122,12 +125,16 @@ class SFTDataset(Dataset):
             file_path,
             block_size,
             image_tags_file_path=None,
-            tokens_per_image=-1
+            tokens_per_image=-1,
+            image_tok=None
     ):
         super().__init__()
+        if block_size <= 0:
+            raise ValueError(f"block_size must be > 0, got {block_size}")
 
         self.block_size = block_size
         self.tokens_per_image = tokens_per_image
+        self.image_tok = image_tok
         self.input_ids = []
         self.image_tags = []
         self.plain_text = False
@@ -177,35 +184,44 @@ class SFTDataset(Dataset):
         else:
             inputs = torch.tensor(inputs).long()
 
-        image_tok = TrainerTools().tokenizer.image
+        image_tok = self.image_tok if self.image_tok is not None else TrainerTools().tokenizer.image
         image_tag = self.image_tags[item] if (self.image_tags and item < len(self.image_tags)) else None
 
-        if self.tokens_per_image != -1 and image_tag and (inputs == image_tok).any().item():
-            inputs, _ = repeat_image_tok(inputs, self.tokens_per_image)
+        has_valid_tpi = self.tokens_per_image is not None and self.tokens_per_image > 0
+        if has_valid_tpi and image_tok is not None and image_tag and (inputs == image_tok).any().item():
+            inputs, _ = repeat_image_tok(inputs, self.tokens_per_image, image_tok=image_tok)
         else:
             image_tag = None
+            if image_tok is not None and (inputs == image_tok).any().item():
+                inputs = inputs[inputs != image_tok]
 
         if len(inputs) > self.block_size:
             inputs = inputs[:self.block_size]
-            if self.tokens_per_image != -1 and image_tag:
-                actual_img_tokens = (inputs == image_tok).sum().item()
-                if actual_img_tokens == 0:
+
+        if has_valid_tpi and image_tok is not None and image_tag:
+            actual_img_tokens = (inputs == image_tok).sum().item()
+            if actual_img_tokens == 0:
+                image_tag = None
+            else:
+                max_tag_tokens = len(image_tag) * self.tokens_per_image if isinstance(image_tag, list) else self.tokens_per_image
+                valid_len = min(actual_img_tokens - (actual_img_tokens % self.tokens_per_image), max_tag_tokens)
+                if valid_len == 0:
+                    inputs = inputs[inputs != image_tok]
                     image_tag = None
                 else:
-                    valid_len = actual_img_tokens - (actual_img_tokens % self.tokens_per_image)
-                    if valid_len == 0:
-                        inputs = inputs[inputs != image_tok]
-                        image_tag = None
-                    else:
-                        if actual_img_tokens != valid_len:
-                            # 移除末尾残缺的超出部分 <image> token
-                            img_indices = (inputs == image_tok).nonzero(as_tuple=True)[0]
-                            to_remove_indices = img_indices[valid_len:]
-                            keep_mask = torch.ones_like(inputs, dtype=torch.bool)
-                            keep_mask[to_remove_indices] = False
-                            inputs = inputs[keep_mask]
-                        num_valid_images = valid_len // self.tokens_per_image
+                    if actual_img_tokens != valid_len:
+                        # 移除末尾残缺或超出 image_tag 数量的 <image> token
+                        img_indices = (inputs == image_tok).nonzero(as_tuple=True)[0]
+                        to_remove_indices = img_indices[valid_len:]
+                        keep_mask = torch.ones_like(inputs, dtype=torch.bool)
+                        keep_mask[to_remove_indices] = False
+                        inputs = inputs[keep_mask]
+                    num_valid_images = valid_len // self.tokens_per_image
+                    if isinstance(image_tag, list):
                         image_tag = image_tag[:num_valid_images]
+
+        if inputs.numel() == 0:
+            inputs = torch.tensor([_resolve_pad_token_id()], dtype=torch.long)
 
         return {
             'inputs': inputs,
@@ -244,6 +260,8 @@ class DPODataset(Dataset):
          ]
     """
     def __init__(self, file_path, block_size):
+        if block_size <= 0:
+            raise ValueError(f"block_size must be > 0, got {block_size}")
         self.block_size = block_size
         self.data = []
         self.plain_text = False
@@ -306,8 +324,14 @@ class DPODataset(Dataset):
             chosen_id = chosen_raw
             rejected_id = rejected_raw
 
-        if isinstance(chosen_id, (np.ndarray, torch.Tensor)): chosen_id = chosen_id.tolist()
-        if isinstance(rejected_id, (np.ndarray, torch.Tensor)): rejected_id = rejected_id.tolist()
+        if isinstance(chosen_id, (np.ndarray, torch.Tensor)):
+            chosen_id = chosen_id.tolist()
+        elif not isinstance(chosen_id, list):
+            chosen_id = list(chosen_id)
+        if isinstance(rejected_id, (np.ndarray, torch.Tensor)):
+            rejected_id = rejected_id.tolist()
+        elif not isinstance(rejected_id, list):
+            rejected_id = list(rejected_id)
 
         chosen_prompt, chosen_comp = self._split_prompt_completion(chosen_id)
         rejected_prompt, rejected_comp = self._split_prompt_completion(rejected_id)
@@ -316,21 +340,64 @@ class DPODataset(Dataset):
         system_id = TrainerTools().tokenizer.system
         assistant_id = TrainerTools().tokenizer.assistant
 
-        # 如果未找到 assistant 标记或无有效回答，将 [user_id, assistant_id] 置于序列开头，确保后续 token 作为回答保留
+        min_prompt_len = 2
+        max_comp_len = max(self.block_size - min_prompt_len, 1)
+
+        def _truncate_prompt(p_ids: list, avail_len: int) -> list:
+            res = list(p_ids)
+            if len(res) > avail_len:
+                res = res[-avail_len:]
+                if user_id is not None and res[0] not in (user_id, system_id) and len(res) >= 2:
+                    res[0] = user_id
+                if assistant_id is not None and res[-1] != assistant_id:
+                    res[-1] = assistant_id
+            return res
+
+        # 如果单边或双边未找到 assistant 标记或无有效回答：
+        # - 若原序列已包含 assistant_id（说明回复为空），保留原序列末尾截断（交由 loss 层安全过滤全 -100），
+        #   禁止在其头部拼接 [user_id, assistant_id] 导致 Prompt 被误判为 Completion；
+        # - 若原序列完全不含 assistant_id，才在开头补 [user_id, assistant_id] 后截断正文；
+        # - 有效的一边仍按左截断 prompt、保留 completion 策略，避免 prompt 过长时整段截掉回答。
         if chosen_prompt is None or rejected_prompt is None:
-            max_body = max(self.block_size - 2, 1)
-            safe_chosen = ([user_id, assistant_id] + chosen_id[:max_body]) if chosen_prompt is None else chosen_id[
-                                                                                                         :self.block_size]
-            safe_rejected = (
-                        [user_id, assistant_id] + rejected_id[:max_body]) if rejected_prompt is None else rejected_id[
-                                                                                                          :self.block_size]
+            system_id = TrainerTools().tokenizer.system
+            can_prepend_tags = (user_id is not None and assistant_id is not None)
+
+            def _has_dialog_tag(seq: list[int]) -> bool:
+                return (
+                    (assistant_id is not None and assistant_id in seq)
+                    or (user_id is not None and user_id in seq)
+                    or (system_id is not None and system_id in seq)
+                )
+
+            max_body = max(self.block_size - 2, 0)
+            if chosen_prompt is None:
+                if _has_dialog_tag(chosen_id) or not can_prepend_tags:
+                    safe_chosen = chosen_id[-self.block_size:] if self.block_size > 0 else []
+                else:
+                    safe_chosen = ([user_id, assistant_id] + chosen_id[:max_body])[:self.block_size]
+            else:
+                c_comp = chosen_comp[:max_comp_len]
+                c_avail = max(self.block_size - len(c_comp), min_prompt_len)
+                safe_chosen = (_truncate_prompt(chosen_prompt, c_avail) + c_comp)[:self.block_size]
+
+            if rejected_prompt is None:
+                if _has_dialog_tag(rejected_id) or not can_prepend_tags:
+                    safe_rejected = rejected_id[-self.block_size:] if self.block_size > 0 else []
+                else:
+                    safe_rejected = ([user_id, assistant_id] + rejected_id[:max_body])[:self.block_size]
+            else:
+                r_comp = rejected_comp[:max_comp_len]
+                r_avail = max(self.block_size - len(r_comp), min_prompt_len)
+                safe_rejected = (_truncate_prompt(rejected_prompt, r_avail) + r_comp)[:self.block_size]
+
+            if not safe_chosen:
+                safe_chosen = [_resolve_pad_token_id()]
+            if not safe_rejected:
+                safe_rejected = [_resolve_pad_token_id()]
             return {
                 'chosen': safe_chosen,
                 'rejected': safe_rejected
             }
-
-        min_prompt_len = 2
-        max_comp_len = max(self.block_size - min_prompt_len, 1)
 
         if len(chosen_comp) > max_comp_len:
             chosen_comp = chosen_comp[:max_comp_len]
@@ -339,22 +406,12 @@ class DPODataset(Dataset):
 
         avail_prompt_len = max(self.block_size - max(len(chosen_comp), len(rejected_comp)), min_prompt_len)
 
-        def _truncate_prompt(p_ids: list) -> list:
-            res = list(p_ids)
-            if len(res) > avail_prompt_len:
-                res = res[-avail_prompt_len:]
-                if res[0] not in (user_id, system_id) and len(res) >= 2:
-                    res[0] = user_id
-                if res[-1] != assistant_id:
-                    res[-1] = assistant_id
-            return res
-
-        c_prompt_ids = _truncate_prompt(chosen_prompt)
-        r_prompt_ids = c_prompt_ids if chosen_prompt == rejected_prompt else _truncate_prompt(rejected_prompt)
+        c_prompt_ids = _truncate_prompt(chosen_prompt, avail_prompt_len)
+        r_prompt_ids = c_prompt_ids if chosen_prompt == rejected_prompt else _truncate_prompt(rejected_prompt, avail_prompt_len)
 
         return {
-            'chosen': c_prompt_ids + chosen_comp,
-            'rejected': r_prompt_ids + rejected_comp
+            'chosen': (c_prompt_ids + chosen_comp)[:self.block_size],
+            'rejected': (r_prompt_ids + rejected_comp)[:self.block_size]
         }
 
 
@@ -416,10 +473,21 @@ class RLDataset(Dataset):
 
         if self.plain_text:
             question = TrainerTools().tokenizer.apply_chat_template(prompt_raw)
-            answer = TrainerTools().tokenizer.encode(answer_raw) if answer_raw else None
+            if answer_raw is not None and answer_raw != '':
+                if isinstance(answer_raw, (list, np.ndarray, torch.Tensor)):
+                    answer = answer_raw
+                else:
+                    answer = TrainerTools().tokenizer.encode(str(answer_raw))
+            else:
+                answer = None
         else:
             question = prompt_raw
-            answer = answer_raw
+            if answer_raw is None or answer_raw == '':
+                answer = None
+            elif isinstance(answer_raw, str):
+                answer = TrainerTools().tokenizer.encode(answer_raw)
+            else:
+                answer = answer_raw
 
         # 转换为 Tensor
         if isinstance(question, np.ndarray):
@@ -427,8 +495,19 @@ class RLDataset(Dataset):
         else:
             prompt_tensor = torch.tensor(question).long()
 
-        if prompt_tensor.numel() > 0 and prompt_tensor[-1] != TrainerTools().tokenizer.assistant:
-            prompt_tensor = torch.cat([prompt_tensor, torch.tensor([TrainerTools().tokenizer.assistant], dtype=prompt_tensor.dtype)])
+        assistant_id = TrainerTools().tokenizer.assistant
+        end_id = TrainerTools().tokenizer.end
+        if prompt_tensor.numel() > 0 and assistant_id is not None:
+            # 若末尾为空 assistant 轮次生成的 [<assistant>, </s>]，剥离尾部 </s> 避免重复追加 <assistant>
+            if (
+                    end_id is not None
+                    and prompt_tensor.numel() >= 2
+                    and prompt_tensor[-2].item() == assistant_id
+                    and prompt_tensor[-1].item() == end_id
+            ):
+                prompt_tensor = prompt_tensor[:-1]
+            elif prompt_tensor[-1].item() != assistant_id:
+                prompt_tensor = torch.cat([prompt_tensor, torch.tensor([assistant_id], dtype=prompt_tensor.dtype)])
 
         if answer is not None:
             if isinstance(answer, np.ndarray):

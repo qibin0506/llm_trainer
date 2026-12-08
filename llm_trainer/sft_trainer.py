@@ -1,4 +1,4 @@
-from typing import Optional, Tuple, List
+from typing import Optional, Tuple, List, Union
 
 import torch
 from torch.utils.data import Dataset
@@ -38,10 +38,14 @@ class SFTTrainer(BaseTrainer):
             train_config: TrainConfig,
             eval_prompts: List[str],
             generation_service: Optional[GenerationService] = None,
-            eval_image_tags: Optional[List[str]] = None
+            eval_image_tags: Optional[List[Union[str, List[str]]]] = None
     ):
         self.sft_config = train_config.sft_config
-        self.pixel_values_provider = self.sft_config.pixel_values_provider
+        self.pixel_values_provider = (
+            self.sft_config.pixel_values_provider
+            if isinstance(train_config.model_config, VLMConfig)
+            else None
+        )
         self.eval_image_tags = eval_image_tags
         self.chunked_cross_entropy_size = self.sft_config.chunked_cross_entropy_size
 
@@ -55,11 +59,6 @@ class SFTTrainer(BaseTrainer):
 
         self.criterion, self.kd_loss = self._init_loss()
 
-        if isinstance(train_config.model_config, VLMConfig):
-            self.pixel_values_provider = self.sft_config.pixel_values_provider
-        else:
-            self.pixel_values_provider = None
-
     def _new_model(self, train_config: TrainConfig):
         if isinstance(train_config.model_config, VLMConfig):
             return VlmModel(train_config.model_config)
@@ -69,6 +68,11 @@ class SFTTrainer(BaseTrainer):
     def _check_freeze_llm_model(self, model):
         # freeze llm model for vlm training
         if self.sft_config.freeze_llm_model:
+            if not isinstance(model, VlmModel):
+                raise ValueError(
+                    "sft_config.freeze_llm_model=True is only supported for VlmModel "
+                    "(freezes LLM backbone and trains only multi_modal_projector)."
+                )
             for name, param in model.named_parameters():
                 if not any(sub_module in name for sub_module in ['multi_modal_projector']):
                     param.requires_grad = False
@@ -124,7 +128,10 @@ class SFTTrainer(BaseTrainer):
 
         eval_image_tag = self.eval_image_tags[eval_idx]
         if isinstance(self.train_config.model_config, VLMConfig) and self.pixel_values_provider and eval_image_tag:
-            raw_pixel_values = self.pixel_values_provider([eval_image_tag])
+            valid_tags = [t for t in eval_image_tag if t] if isinstance(eval_image_tag, list) else [eval_image_tag]
+            if not valid_tags:
+                return None, None
+            raw_pixel_values = self.pixel_values_provider(valid_tags)
             if raw_pixel_values is not None:
                 if self.generation_service is not None:
                     gen_model = getattr(self.generation_service, 'gen_model', None)
@@ -142,6 +149,7 @@ class SFTTrainer(BaseTrainer):
 
         image_tag_file_path = None
         tokens_per_image = -1
+        image_tok = None
 
         if isinstance(self.train_config.model_config, VLMConfig):
             if self.sft_config.image_tags_file_dataset:
@@ -150,7 +158,15 @@ class SFTTrainer(BaseTrainer):
             if self.train_config.model_config.tokens_per_image:
                 tokens_per_image = self.train_config.model_config.tokens_per_image
 
-        return SFTDataset(file_path, block_size, image_tag_file_path, tokens_per_image), file_path
+            image_tok = self.train_config.model_config.image_tok
+
+        return SFTDataset(
+            file_path,
+            block_size,
+            image_tag_file_path,
+            tokens_per_image,
+            image_tok=image_tok,
+        ), file_path
 
     def _init_loss(self) -> Tuple[torch.nn.Module, Optional[torch.nn.Module]]:
         return LMLoss(), KDLoss() if self.sft_config.kd_config else None
@@ -162,6 +178,8 @@ class SFTTrainer(BaseTrainer):
         if kd_config is not None and kd_config.kd_coef > 0.0:
             with torch.no_grad():
                 teacher_logits = kd_config.teacher_logits_provider(inputs, attention_mask)
+            if teacher_logits is None:
+                return None, 0.0
             return teacher_logits, kd_config.kd_coef
         return None, 0.0
 
@@ -173,7 +191,7 @@ class SFTTrainer(BaseTrainer):
             labels,
             model: Optional[torch.nn.Module] = None,
             teacher_logits: Optional[torch.Tensor] = None,
-            kd_coef: float = 0.0,
+            kd_coef: Optional[float] = None,
             loss_denom: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         if isinstance(result, dict) and "loss" in result:
@@ -181,10 +199,10 @@ class SFTTrainer(BaseTrainer):
 
         ce_loss = self.criterion(result['logits'], labels, loss_denom=loss_denom)
 
-        if teacher_logits is None and self.sft_config.kd_config is not None and self.sft_config.kd_config.kd_coef > 0.0:
+        if teacher_logits is None and kd_coef is None and self.sft_config.kd_config is not None and self.sft_config.kd_config.kd_coef > 0.0:
             teacher_logits, kd_coef = self._get_teacher_logits_and_kd_coef(inputs, attention_mask)
 
-        if teacher_logits is None or kd_coef <= 0.0:
+        if teacher_logits is None or not kd_coef or kd_coef <= 0.0:
             return ce_loss, ce_loss
 
         kd_loss = self.kd_loss(result['logits'], teacher_logits, labels, loss_denom=loss_denom)

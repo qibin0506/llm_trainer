@@ -32,6 +32,7 @@ from .utils import (
     set_seed,
     autocast,
     is_bf16_supported,
+    is_fp16_supported,
     empty_cache,
     _build_deepspeed_kwargs,
     _build_data_loader_config
@@ -110,9 +111,18 @@ class BaseTrainer:
 
     def _init_scaler(self):
         device_type = TrainerTools().parallel.device_type
-        enable_scaler = TrainerTools().use_amp and (
-                    TrainerTools().compute_dtype == 'fp16'
-                    or (TrainerTools().compute_dtype == 'auto' and not is_bf16_supported()))
+        enable_scaler = (
+            TrainerTools().use_amp
+            and device_type not in ('cpu', 'mps')
+            and (
+                TrainerTools().compute_dtype == 'fp16'
+                or (
+                    TrainerTools().compute_dtype == 'auto'
+                    and not is_bf16_supported()
+                    and is_fp16_supported()
+                )
+            )
+        )
         try:
             self.scaler = torch.amp.GradScaler(device=device_type, enabled=enable_scaler)
         except (AttributeError, TypeError, ValueError):
@@ -145,6 +155,7 @@ class BaseTrainer:
             exclude_prefixes: Optional[List[str]] = None
     ):
         max_elements_per_chunk = int(os.environ.get('LOAD_WEIGHTS_MAX_ELEMENTS_PER_CHUNK', 100_000_000))
+        ignored_metadata_files = {'steps.pt', 'extra_module_state_dict.pt'}
 
         if TrainerTools().parallel.is_main_process:
             Logger.std_log(f"Loading external weights from {weights_path} ...")
@@ -152,12 +163,38 @@ class BaseTrainer:
         if os.path.isfile(weights_path):
             files = [weights_path]
         elif os.path.isdir(weights_path):
-            st_files = [f for f in os.listdir(weights_path) if f.endswith('.safetensors')]
+            entries = os.listdir(weights_path)
+            st_files = [
+                f for f in entries
+                if f.endswith('.safetensors') and os.path.isfile(os.path.join(weights_path, f))
+            ]
             if st_files:
                 files = [os.path.join(weights_path, f) for f in st_files]
             else:
-                pt_files = [f for f in os.listdir(weights_path) if f.endswith(('.bin', '.pt', '.pth'))]
+                pt_files = [
+                    f for f in entries
+                    if f.endswith(('.bin', '.pt', '.pth'))
+                    and f not in ignored_metadata_files
+                    and os.path.isfile(os.path.join(weights_path, f))
+                ]
                 files = [os.path.join(weights_path, f) for f in pt_files]
+
+            if not files:
+                has_ds_ckpt = (
+                    os.path.isfile(os.path.join(weights_path, 'latest'))
+                    or any(
+                        f.startswith('global_step') and os.path.isdir(os.path.join(weights_path, f))
+                        for f in entries
+                    )
+                )
+                if has_ds_ckpt:
+                    raise ValueError(
+                        f"'{weights_path}' appears to be a DeepSpeed ZeRO checkpoint directory "
+                        "(contains 'latest' or 'global_step*' subdirectories) without consolidated weight files. "
+                        "Please convert it first (e.g. via `zero_to_fp32.py` or "
+                        "`deepspeed.utils.zero_to_fp32.convert_zero_checkpoint_to_fp32_state_dict`) "
+                        "and pass the exported weight file."
+                    )
         else:
             raise ValueError(f"Invalid weight_path: {weights_path}")
 
@@ -177,6 +214,10 @@ class BaseTrainer:
         except ImportError: ...
 
         target_model = model.module if hasattr(model, 'module') else model
+        param_name_to_id = {name: id(p) for name, p in target_model.named_parameters(remove_duplicate=False)}
+        total_unique_params = len(set(param_name_to_id.values()))
+        buffer_names = {name for name, _ in target_model.named_buffers()}
+        loaded_param_ids = set()
 
         for f in files:
             state_dict = {}
@@ -188,9 +229,19 @@ class BaseTrainer:
                         raise ImportError("Please install safetensors: pip install safetensors")
                     state_dict = load_file(f, device="cpu")
                 else:
-                    state_dict = torch.load(f, map_location="cpu", weights_only=True)
-                    if isinstance(state_dict, dict) and 'model_state_dict' in state_dict:
-                        state_dict = state_dict['model_state_dict']
+                    loaded_obj = torch.load(f, map_location="cpu", weights_only=True)
+                    if isinstance(loaded_obj, dict) and 'model_state_dict' in loaded_obj:
+                        loaded_obj = loaded_obj['model_state_dict']
+                    if isinstance(loaded_obj, dict):
+                        state_dict = {k: v for k, v in loaded_obj.items() if isinstance(v, torch.Tensor)}
+                    else:
+                        state_dict = {}
+
+            if any(k.startswith('module.') for k in state_dict):
+                state_dict = {
+                    (k[len('module.'):] if k.startswith('module.') else k): v
+                    for k, v in state_dict.items()
+                }
 
             if exclude_prefixes:
                 state_dict = {
@@ -199,14 +250,13 @@ class BaseTrainer:
                 }
 
             if prefixes:
-                mapped_state_dict = {}
+                mapped_state_dict = dict(state_dict)
                 for k, v in state_dict.items():
-                    mapped_state_dict[k] = v
                     for prefix in prefixes:
                         if prefix:
-                            mapped_state_dict[prefix + k] = v
+                            mapped_state_dict.setdefault(prefix + k, v)
                             if k.startswith(prefix):
-                                mapped_state_dict[k[len(prefix):]] = v
+                                mapped_state_dict.setdefault(k[len(prefix):], v)
                 state_dict = mapped_state_dict
 
             valid_keys = []
@@ -217,6 +267,8 @@ class BaseTrainer:
                 object_list = [valid_keys]
                 torch.distributed.broadcast_object_list(object_list, src=0)
                 valid_keys = object_list[0]
+
+            valid_keys_set = set(valid_keys)
 
             if is_zero3:
                 import deepspeed
@@ -235,15 +287,34 @@ class BaseTrainer:
                                 if n in state_dict:
                                     p.data.copy_(state_dict[n].to(p.device, dtype=p.dtype))
 
+                    # GatheredParameters 仅同步带 ds_id 的 ZeRO-3 分片参数；普通参数需手动跨 rank 广播
+                    if TrainerTools().parallel.world_size > 1:
+                        for p in chunk_params:
+                            if not hasattr(p, 'ds_id'):
+                                orig_dtype = p.dtype
+                                if orig_dtype == torch.bool:
+                                    comm_dtype = torch.uint8
+                                elif orig_dtype == torch.bfloat16 and dist.get_backend() == 'gloo':
+                                    comm_dtype = torch.float32
+                                else:
+                                    comm_dtype = orig_dtype
+                                tmp_tensor = p.data.to(device=TrainerTools().parallel.device, dtype=comm_dtype).contiguous()
+                                torch.distributed.broadcast(tmp_tensor, src=0)
+                                p.data.copy_(tmp_tensor.to(device=p.device, dtype=orig_dtype, non_blocking=False))
+
                     chunk_params.clear()
                     chunk_names.clear()
                     current_elements = 0
 
                 with torch.no_grad():
-                    for name, param in target_model.named_parameters():
-                        if name in valid_keys:
+                    for name, param in target_model.named_parameters(remove_duplicate=False):
+                        param_id = id(param)
+                        if param_id in loaded_param_ids:
+                            continue
+                        if name in valid_keys_set:
                             chunk_params.append(param)
                             chunk_names.append(name)
+                            loaded_param_ids.add(param_id)
                             current_elements += getattr(param, 'ds_numel', param.numel())
 
                             if current_elements >= max_elements_per_chunk:
@@ -252,23 +323,51 @@ class BaseTrainer:
                     _flush_chunk()
 
                     for name, buf in target_model.named_buffers():
-                        if name in valid_keys:
+                        if name in valid_keys_set:
                             if TrainerTools().parallel.is_main_process:
                                 buf.data.copy_(state_dict[name].to(buf.device, dtype=buf.dtype))
                             if TrainerTools().parallel.world_size > 1:
-                                tmp_tensor = buf.data.to(TrainerTools().parallel.device).contiguous()
+                                orig_dtype = buf.dtype
+                                if orig_dtype == torch.bool:
+                                    comm_dtype = torch.uint8
+                                elif orig_dtype == torch.bfloat16 and dist.get_backend() == 'gloo':
+                                    comm_dtype = torch.float32
+                                else:
+                                    comm_dtype = orig_dtype
+                                tmp_tensor = buf.data.to(device=TrainerTools().parallel.device, dtype=comm_dtype).contiguous()
                                 torch.distributed.broadcast(tmp_tensor, src=0)
-                                buf.data.copy_(tmp_tensor.to(buf.device, non_blocking=False))
+                                buf.data.copy_(tmp_tensor.to(device=buf.device, dtype=orig_dtype, non_blocking=False))
             else:
-                target_model.load_state_dict(state_dict, strict=False)
+                matched_param_names = [n for n in param_name_to_id if n in valid_keys_set]
+                has_matched_buffers = any(n in valid_keys_set for n in buffer_names)
+                if matched_param_names or has_matched_buffers:
+                    target_model.load_state_dict(state_dict, strict=False)
+                    for n in matched_param_names:
+                        loaded_param_ids.add(param_name_to_id[n])
 
             del state_dict
             import gc
             gc.collect()
             empty_cache()
 
+        if total_unique_params > 0 and len(loaded_param_ids) == 0:
+            raise RuntimeError(
+                f"No parameters in target model matched any tensor keys from '{weights_path}' "
+                f"(0/{total_unique_params} parameters loaded). "
+                "Please verify the checkpoint path, format, and key prefixes."
+            )
+
         if TrainerTools().parallel.is_main_process:
-            Logger.std_log("Successfully loaded weights.")
+            missing_count = total_unique_params - len(loaded_param_ids)
+            if missing_count > 0:
+                Logger.std_log(
+                    f"Successfully loaded {len(loaded_param_ids)}/{total_unique_params} parameters "
+                    f"({missing_count} parameters not found in checkpoint and kept as initialized)."
+                )
+            else:
+                Logger.std_log(
+                    f"Successfully loaded all {len(loaded_param_ids)}/{total_unique_params} parameters."
+                )
 
     def _init_train_model_and_optim(self, initial_lr: float):
         with self._new_model_context(self.parallel_kwargs):
@@ -314,6 +413,10 @@ class BaseTrainer:
 
     def _config_optim(self, model, initial_lr):
         optim_config = self.train_config.optim_config
+        if optim_config.optim_type not in ('adam', 'lion', 'muon'):
+            raise ValueError(
+                f"Unsupported optim_type '{optim_config.optim_type}'. Expected one of ('adam', 'lion', 'muon')."
+            )
         optim_cls = self._get_optim_cls()
 
         group_data = self._build_optimizer_param_groups(model, optim_config, name_prefix="base")
@@ -333,18 +436,20 @@ class BaseTrainer:
             for p in g.get("params", []):
                 self._param_id_to_max_lr[id(p)] = g_max_lr
 
-        if group_data["type"] == "muon":
+        if group_data["type"] == "muon" and len(group_data["muon_groups"]) > 0:
             muon_wd = optim_config.muon_weight_decay
             if muon_wd is None:
                 muon_wd = optim_config.weight_decay if optim_config.weight_decay is not None else 0.01
 
-            if self.is_ds:
+            if self._use_ds_zero_muon():
                 self._warn_ds_muon_unsupported_options(optim_config)
                 ds_muon = _get_ds_muon(all_raw_groups)
 
                 if ds_muon is None:
                     raise RuntimeError('Current DeepSpeed version does not support Muon optimizer.')
                 return ds_muon
+
+            self._validate_ds_zero0_muon_compat()
 
             return MuonWithAdamW(
                 muon_params=group_data["muon_groups"],
@@ -360,14 +465,40 @@ class BaseTrainer:
                 adamw_cls=optim_cls
             )
         else:
+            fallback_groups = group_data["adamw_groups"] if group_data["type"] == "muon" else group_data["groups"]
             return optim_cls(
-                group_data["groups"],
+                fallback_groups,
                 lr=initial_lr,
                 betas=optim_config.betas if optim_config.betas is not None else (
                     (0.95, 0.98) if optim_config.optim_type == 'lion' else (0.9, 0.999)),
                 weight_decay=optim_config.weight_decay if optim_config.weight_decay is not None else (
                     0.015 if optim_config.optim_type == 'lion' else 0.01)
             )
+
+    def _validate_ds_zero0_muon_compat(self):
+        if not self.is_ds:
+            return
+        kwargs = self.parallel_kwargs or {}
+        bf16_enabled = isinstance(kwargs.get("bf16"), dict) and bool(kwargs["bf16"].get("enabled", False))
+        fp16_enabled = isinstance(kwargs.get("fp16"), dict) and bool(kwargs["fp16"].get("enabled", False))
+        if bf16_enabled or fp16_enabled:
+            raise ValueError(
+                "DeepSpeed ZeRO Stage 0 with BF16/FP16 flattens parameter groups into 1D tensors, "
+                "which is incompatible with 2D Muon optimizer (`MuonWithAdamW`). "
+                "Please use ZeRO Stage 1/2/3 (DsZero1Config/DsZero2Config/DsZero3Config), "
+                "or switch to FP32 (`COMPUTE_DTYPE=fp32`), or use `PARALLEL_TYPE=none`."
+            )
+
+    def _use_ds_zero_muon(self) -> bool:
+        """
+        DeepSpeed 内置的 MuonWithAuxAdam 仅在 ZeRO Stage 1/2/3 下才由 ZeRO 优化器接管执行
+        动量与 Newton-Schulz 正交化；在 ZeRO Stage 0 下会静默退化为普通 SGD 且无法处理 None 梯度。
+        """
+        if not self.is_ds:
+            return False
+        zero_opt = (self.parallel_kwargs or {}).get("zero_optimization")
+        stage = zero_opt.get("stage", 0) if isinstance(zero_opt, dict) else 0
+        return stage >= 1
 
     def _warn_ds_muon_unsupported_options(self, *optim_configs):
         if not self.is_ds or not TrainerTools().parallel.is_main_process:
@@ -434,6 +565,20 @@ class BaseTrainer:
 
     def _build_optimizer_param_groups(self, module: torch.nn.Module, optim_config, name_prefix: str = ""):
         optim_type = optim_config.optim_type
+        if (
+            optim_type == 'lion'
+            and optim_config.auto_optimize_optimizer
+            and self.is_ds
+            and self.parallel_kwargs
+            and 'zero_optimization' in self.parallel_kwargs
+            and 'offload_optimizer' in self.parallel_kwargs['zero_optimization']
+            and self.parallel_kwargs['zero_optimization']['offload_optimizer'].get('device') in ('cpu', 'nvme')
+            and torch.cuda.is_available()
+        ):
+            try:
+                if version.parse(importlib.metadata.version("deepspeed")) < version.parse('0.17.6'):
+                    optim_type = 'adam'
+            except Exception: ...
         weight_decay = optim_config.weight_decay if optim_config.weight_decay is not None else (
             0.015 if optim_type == 'lion' else 0.01)
         lr = optim_config.initial_lr
@@ -497,11 +642,13 @@ class BaseTrainer:
             orig_shape = getattr(param, "ds_shape", param.shape)
             param_ndim = len(orig_shape)
             is_2d = (param_ndim == 2)
-            is_special = any(kw in name.lower() for kw in adam_keywords)
+            name_lower = name.lower()
+            is_moe_router = name_lower.endswith(".gate.weight") or name_lower == "gate.weight"
+            is_special = any(kw in name_lower for kw in adam_keywords) or is_moe_router
             if is_2d and not is_special:
                 muon_params.append(param)
             else:
-                if "bias" in name.lower() or "norm" in name.lower() or param_ndim <= 1:
+                if "bias" in name_lower or "norm" in name_lower or param_ndim <= 1:
                     adam_no_decay_params.append(param)
                 else:
                     adam_decay_params.append(param)
@@ -567,7 +714,8 @@ class BaseTrainer:
                 max_lr=max_lr,
                 cosine_annealing_period=cosine_annealing_period,
                 cosine_annealing_period_mul=cosine_annealing_period_mul,
-                need_log=TrainerTools().parallel.is_main_process
+                need_log=TrainerTools().parallel.is_main_process,
+                log_initial=False
             )
 
         return NoneLRScheduler(initial_lr)
@@ -597,10 +745,17 @@ class BaseTrainer:
 
             self.lr_scheduler.restore_ckpt_dict(steps_dict)
             restore_rng_state_dict(self.resume_rng_state)
+            # 仅在需要快进 (resume_batch_idx > 0) 时保留 resume_rng_state 待快进后恢复；
+            # 在 Epoch/文件起点 (resume_batch_idx == 0) 续训时，避免重复恢复回滚 iter(train_data_loader) 后的 RNG 状态
+            if self.resume_batch_idx == 0:
+                self.resume_rng_state = None
 
             if TrainerTools().parallel.is_main_process:
                 log_dict = {k: v for k, v in steps_dict.items() if k not in ('rng_state', 'dataloader_rng_state')}
                 Logger.std_log(f'[Resume] Restored steps state: {log_dict}')
+        else:
+            # 仅在非续训的全新训练启动时记录 step: 0 初始学习率，避免续训在 lr.txt 中插入假 step: 0 折返点
+            self.lr_scheduler.log_current_lr()
 
     def _convert_train_args(self) -> Tuple[dict, dict, dict]:
         parallel_kwargs: Optional[Dict[str, Any]] = None
@@ -638,6 +793,8 @@ class BaseTrainer:
 
             parallel_kwargs.pop('activation_checkpointing', None)
             parallel_kwargs.pop('gradient_clipping', None)
+            parallel_kwargs.pop('flops_profiler', None)
+            parallel_kwargs.pop('wall_clock_breakdown', None)
             parallel_kwargs.get("zero_optimization", {}).pop("offload_optimizer", None)
 
             if stage != 3:
@@ -656,7 +813,7 @@ class BaseTrainer:
             labels: torch.Tensor,
             model: Optional[torch.nn.Module] = None,
             teacher_logits: Optional[torch.Tensor] = None,
-            kd_coef: float = 0.0,
+            kd_coef: Optional[float] = None,
             loss_denom: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]: ...
 
@@ -782,7 +939,9 @@ class BaseTrainer:
             self.train_model.optimizer._is_gradient_accumulation_boundary = None
 
         if hasattr(self.train_model, 'micro_steps'):
-            self.train_model.micro_steps = 0
+            self.train_model.micro_steps = (
+                getattr(self.train_model, 'global_steps', 0) * self.gradient_accumulation_steps
+            )
 
     def _update_step(self, is_last_step: bool = False):
         self._apply_grad_clipping()
@@ -852,7 +1011,24 @@ class BaseTrainer:
         if eval_prompt is None:
             return
 
-        eval_pixel_values, tokens_per_image = self._get_eval_pixel_values_and_tokens_count(self.eval_idx)
+        img_load_error: Optional[BaseException] = None
+        img_load_error_msg: Optional[str] = None
+        eval_pixel_values, tokens_per_image = None, None
+        if TrainerTools().parallel.is_main_process:
+            try:
+                eval_pixel_values, tokens_per_image = self._get_eval_pixel_values_and_tokens_count(self.eval_idx)
+            except Exception as e:
+                img_load_error = e
+                img_load_error_msg = f"{type(e).__name__}: {e}"
+        if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
+            err_list = [img_load_error_msg]
+            dist.broadcast_object_list(err_list, src=0)
+            img_load_error_msg = err_list[0]
+        if img_load_error is not None:
+            raise img_load_error
+        if img_load_error_msg is not None:
+            raise RuntimeError(f"Eval image loading failed on rank 0: {img_load_error_msg}")
+
         if tokens_per_image is None:
             tokens_per_image = -1
             eval_pixel_values = None
@@ -867,41 +1043,59 @@ class BaseTrainer:
 
             if TrainerTools().parallel.is_main_process and response_ids:
                 gen_text = TrainerTools().tokenizer.decode(response_ids[0])
-                with open(os.path.join(_get_log_dir(), 'gen.txt'), 'a') as f:
+                with open(os.path.join(_get_log_dir(), 'gen.txt'), 'a', encoding='utf-8') as f:
                     f.write(f"{tag}, gen->{eval_prompt}{gen_text}\n")
 
             TrainerTools().parallel.wait('eval')
         else:
+            eval_error: Optional[BaseException] = None
+            eval_error_msg: Optional[str] = None
             with unwrap_model_for_generation(self.train_model) as eval_model:
                 eval_model = self._check_eval_model(eval_model)
+                was_training = eval_model.training
                 eval_model.eval()
+                try:
+                    if TrainerTools().parallel.is_main_process:
+                        try:
+                            tokens = torch.tensor(TrainerTools().tokenizer.encode(eval_prompt), dtype=torch.long).unsqueeze(0)
+                            max_new_tokens = self.train_config.eval_config.max_new_tokens
 
-                tokens = torch.tensor(TrainerTools().tokenizer.encode(eval_prompt), dtype=torch.long).unsqueeze(0)
-                max_new_tokens = self.train_config.eval_config.max_new_tokens
+                            with torch.no_grad():
+                                gen_result = generate(
+                                    eval_model,
+                                    prompt=tokens,
+                                    max_new_tokens=max_new_tokens,
+                                    temperature=self.train_config.eval_config.temperature,
+                                    top_k=self.train_config.eval_config.top_k,
+                                    top_p=self.train_config.eval_config.top_p,
+                                    repetition_penalty=self.train_config.eval_config.repetition_penalty,
+                                    exclude_penalty_tokens=self.train_config.eval_config.exclude_penalty_tokens,
+                                    suppress_tokens=self.train_config.eval_config.suppress_tokens,
+                                    pixel_values=eval_pixel_values,
+                                    tokens_per_image=tokens_per_image,
+                                    device=TrainerTools().parallel.device
+                                )
 
-                with torch.no_grad():
-                    gen_result = generate(
-                        eval_model,
-                        prompt=tokens,
-                        max_new_tokens=max_new_tokens,
-                        temperature=self.train_config.eval_config.temperature,
-                        top_k=self.train_config.eval_config.top_k,
-                        top_p=self.train_config.eval_config.top_p,
-                        repetition_penalty=self.train_config.eval_config.repetition_penalty,
-                        exclude_penalty_tokens=self.train_config.eval_config.exclude_penalty_tokens,
-                        suppress_tokens=self.train_config.eval_config.suppress_tokens,
-                        pixel_values=eval_pixel_values,
-                        tokens_per_image=tokens_per_image,
-                        device=TrainerTools().parallel.device
-                    )
+                            with open(os.path.join(_get_log_dir(), 'gen.txt'), 'a', encoding='utf-8') as f:
+                                f.write(f"{tag}, gen->{gen_result}\n")
+                        except Exception as e:
+                            eval_error = e
+                            eval_error_msg = f"{type(e).__name__}: {e}"
 
-                if TrainerTools().parallel.is_main_process:
-                    with open(os.path.join(_get_log_dir(), 'gen.txt'), 'a') as f:
-                        f.write(f"{tag}, gen->{gen_result}\n")
+                    if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
+                        err_list = [eval_error_msg]
+                        dist.broadcast_object_list(err_list, src=0)
+                        eval_error_msg = err_list[0]
 
-                eval_model.train()
+                    TrainerTools().parallel.wait('eval')
+                finally:
+                    if was_training:
+                        eval_model.train()
 
-            TrainerTools().parallel.wait('eval')
+            if eval_error is not None:
+                raise eval_error
+            if eval_error_msg is not None:
+                raise RuntimeError(f"Eval failed on rank 0: {eval_error_msg}")
 
     def _check_eval_model(self, eval_model):
         return eval_model
@@ -931,13 +1125,15 @@ class BaseTrainer:
         ]
 
         stacked_losses = torch.stack(loss_tensors)
-        # 跨卡同步平均
-        if TrainerTools().parallel.parallel_train:
-            if TrainerTools().parallel.device_type == 'mlu':
-                dist.all_reduce(stacked_losses, op=dist.ReduceOp.SUM)
-                stacked_losses.div_(TrainerTools().parallel.world_size)
-            else:
-                dist.all_reduce(stacked_losses, dist.ReduceOp.AVG)
+        # 跨卡同步平均（使用 SUM + div_ 以兼容 NCCL/Gloo/HCCL/CNCL 全后端）
+        if (
+            TrainerTools().parallel.parallel_train
+            and dist.is_available()
+            and dist.is_initialized()
+            and TrainerTools().parallel.world_size > 1
+        ):
+            dist.all_reduce(stacked_losses, op=dist.ReduceOp.SUM)
+            stacked_losses.div_(TrainerTools().parallel.world_size)
 
         return stacked_losses.detach().cpu().tolist()
 
@@ -945,7 +1141,10 @@ class BaseTrainer:
         return None
 
     def _calc_attention_mask(self, inputs):
-        return inputs != TrainerTools().tokenizer.pad
+        pad_id = TrainerTools().tokenizer.pad
+        if pad_id is None:
+            return torch.ones_like(inputs, dtype=torch.bool)
+        return inputs != pad_id
 
     def train(self):
         # 梯度累积步数
@@ -993,38 +1192,46 @@ class BaseTrainer:
                 vocab_size = self.train_config.model_config.vocab_size
 
                 while current_batch_idx < batch_count_per_file:
-                    window_end = min(
-                        current_batch_idx + self.gradient_accumulation_steps,
-                        batch_count_per_file
-                    )
-                    window_size = window_end - current_batch_idx
-                    window_batches = list(islice(data_iterator, window_size))
-                    if not window_batches:
-                        break
+                    try:
+                        window_end = min(
+                            current_batch_idx + self.gradient_accumulation_steps,
+                            batch_count_per_file
+                        )
+                        window_size = window_end - current_batch_idx
+                        window_batches = list(islice(data_iterator, window_size))
+                        if not window_batches:
+                            break
 
-                    actual_accum_steps = len(window_batches)
+                        actual_accum_steps = len(window_batches)
 
-                    # 在累积窗口级别统计全局有效 Token 总数，消除同一累积窗口内不同 micro-batch 间因有效长度差异造成的梯度权重偏置
-                    local_window_valid_tokens = 0
-                    for b_data in window_batches:
-                        b_labels = b_data['labels']
-                        shift_b_labels = b_labels[..., 1:]
-                        valid_mask = (shift_b_labels != -100) & (shift_b_labels >= 0) & (shift_b_labels < vocab_size)
-                        local_window_valid_tokens += int(valid_mask.sum().item())
+                        # 在累积窗口级别统计全局有效 Token 总数，消除同一累积窗口内不同 micro-batch 间因有效长度差异造成的梯度权重偏置
+                        local_window_valid_tokens = 0
+                        for b_data in window_batches:
+                            b_labels = b_data['labels']
+                            shift_b_labels = b_labels[..., 1:]
+                            valid_mask = (shift_b_labels != -100) & (shift_b_labels >= 0) & (shift_b_labels < vocab_size)
+                            local_window_valid_tokens += int(valid_mask.sum().item())
 
-                    window_valid_tokens = torch.tensor(
-                        float(local_window_valid_tokens),
-                        dtype=torch.float32,
-                        device=TrainerTools().parallel.device
-                    )
-                    world_size = 1
-                    if dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1:
-                        world_size = dist.get_world_size()
-                        dist.all_reduce(window_valid_tokens, op=dist.ReduceOp.SUM)
+                        window_valid_tokens = torch.tensor(
+                            float(local_window_valid_tokens),
+                            dtype=torch.float32,
+                            device=TrainerTools().parallel.device
+                        )
+                        world_size = 1
+                        if (
+                            TrainerTools().parallel.parallel_train
+                            and dist.is_available()
+                            and dist.is_initialized()
+                            and TrainerTools().parallel.world_size > 1
+                        ):
+                            world_size = TrainerTools().parallel.world_size
+                            dist.all_reduce(window_valid_tokens, op=dist.ReduceOp.SUM)
 
-                    # 由于后续 backward 及 _avg_loss 均会除以 actual_accum_steps 并在 world_size 张卡间求平均，
-                    # 此处将单 micro-batch 的归一化分母设为 window_valid_tokens / (world_size * actual_accum_steps)
-                    loss_denom = window_valid_tokens.clamp(min=1.0) / float(world_size * actual_accum_steps)
+                        # 由于后续 backward 及 _avg_loss 均会除以 actual_accum_steps 并在 world_size 张卡间求平均，
+                        # 此处将单 micro-batch 的归一化分母设为 window_valid_tokens / (world_size * actual_accum_steps)
+                        loss_denom = window_valid_tokens.clamp(min=1.0) / float(world_size * actual_accum_steps)
+                    except Exception as e:
+                        self._on_exception(e, epoch, current_batch_idx)
 
                     for step_in_window, batch_data in enumerate(window_batches):
                         if self.resume_rng_state is not None:
@@ -1037,7 +1244,8 @@ class BaseTrainer:
                         labels = batch_data['labels']
                         has_padding = batch_data.get('has_padding', None)
                         if has_padding is None:
-                            has_padding = bool((inputs == TrainerTools().tokenizer.pad).any().item())
+                            pad_id = TrainerTools().tokenizer.pad
+                            has_padding = bool((inputs == pad_id).any().item()) if pad_id is not None else False
 
                         try:
                             inputs, labels = inputs.to(TrainerTools().parallel.device), labels.to(TrainerTools().parallel.device)
@@ -1106,7 +1314,7 @@ class BaseTrainer:
                                     values={
                                         'loss/total': avg_loss,
                                         'loss/moe_aux': avg_aux_loss,
-                                        'metrics/ppl': round(perplexity, 4) if avg_ce_loss > 0 else float('inf')
+                                        'metrics/ppl': round(perplexity, 4) if avg_ce_loss >= 0 else float('inf')
                                     }
                                 )
 
@@ -1117,14 +1325,26 @@ class BaseTrainer:
                                 batches_accumulated = 0
 
                                 if 0 < self.train_config.save_interval <= global_steps_since_last_save:
-                                    save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
-                                    save_steps(
-                                        epoch=epoch,
-                                        file_idx=file_idx,
-                                        batch_idx=batch + 1,
-                                        lr_scheduler=self.lr_scheduler,
-                                        dataloader_rng_state=dataloader_rng_state
-                                    )
+                                    next_batch_idx = batch + 1
+                                    is_epoch_last_batch = (next_batch_idx >= batch_count_per_file) and (file_idx + 1 >= file_count)
+                                    if not is_epoch_last_batch:
+                                        save_checkpoint(model=self.train_model, optimizer=self.optimizer, scaler=self.scaler)
+                                        if next_batch_idx >= batch_count_per_file:
+                                            save_steps(
+                                                epoch=epoch,
+                                                file_idx=file_idx + 1,
+                                                batch_idx=0,
+                                                lr_scheduler=self.lr_scheduler,
+                                                dataloader_rng_state=None
+                                            )
+                                        else:
+                                            save_steps(
+                                                epoch=epoch,
+                                                file_idx=file_idx,
+                                                batch_idx=next_batch_idx,
+                                                lr_scheduler=self.lr_scheduler,
+                                                dataloader_rng_state=dataloader_rng_state
+                                            )
                                     global_steps_since_last_save = 0
 
                                 if 0 < self.train_config.eval_interval <= global_steps_since_last_eval:
@@ -1175,7 +1395,13 @@ class BaseTrainer:
                 lr_scheduler=self.lr_scheduler
             )
 
+            global_steps_since_last_save = 0
+            global_steps_since_last_eval = 0
+
             TrainerTools().parallel.on_epoch_end(epoch)
-            self._on_epoch_end(tag=f'epoch:{epoch}')
+            try:
+                self._on_epoch_end(tag=f'epoch:{epoch}')
+            except Exception as e:
+                self._on_exception(e, epoch, -1)
 
         TrainerTools().parallel.destroy()

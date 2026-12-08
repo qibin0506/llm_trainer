@@ -12,10 +12,6 @@ try:
 except ImportError:
     HAS_PLOTLY = False
 
-import matplotlib.pyplot as plt
-from matplotlib.ticker import MaxNLocator
-
-
 def parse_lr_file(lr_file):
     if not os.path.exists(lr_file):
         print(f"Error: '{lr_file}' not found.")
@@ -26,10 +22,13 @@ def parse_lr_file(lr_file):
         for line in f:
             if not line.strip():
                 continue
-            match = re.search(r'step:\s*(\d+).*?lr:\s*([0-9.\-eE]+)', line)
+            match = re.search(r'step:\s*(\d+).*?lr:\s*([+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)', line)
             if match:
-                step = int(match.group(1))
-                lr = float(match.group(2))
+                try:
+                    step = int(match.group(1))
+                    lr = float(match.group(2))
+                except ValueError:
+                    continue
                 lrs[step] = lr
 
     sorted_data = sorted(lrs.items(), key=lambda item: item[0])
@@ -67,6 +66,9 @@ def plot_with_plotly(sorted_data, lr_file):
 
 
 def plot_with_matplotlib(sorted_data, lr_file):  # 增加了 lr_file 参数
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+
     x = [item[0] for item in sorted_data]
     y = [item[1] for item in sorted_data]
 

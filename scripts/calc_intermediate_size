@@ -3,11 +3,16 @@
 if __name__ == '__main__':
     import sys
     arguments = sys.argv[1:]
+    if not arguments:
+        print("Usage: calc_intermediate_size <hidden_size> [multiple_of=64]")
+        sys.exit(1)
     hidden_size = int(arguments[0])
     if len(arguments) > 1:
         multiple_of = int(arguments[1])
     else:
         multiple_of = 64
+    if hidden_size <= 0 or multiple_of <= 0:
+        raise ValueError(f"hidden_size ({hidden_size}) and multiple_of ({multiple_of}) must be > 0")
 
     intermediate_size = 4 * hidden_size
     intermediate_size = int(2 * intermediate_size / 3)

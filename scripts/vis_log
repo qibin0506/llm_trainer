@@ -14,10 +14,6 @@ try:
 except ImportError:
     HAS_PLOTLY = False
 
-import matplotlib.pyplot as plt
-from matplotlib.ticker import MaxNLocator
-
-
 def parse_log_file(loss_file):
     data_map = {}
     all_metric_keys = []
@@ -62,7 +58,7 @@ def parse_log_file(loss_file):
 
                 data_map[sort_key] = current_metrics
 
-            except:
+            except Exception:
                 continue
 
     return data_map, all_metric_keys
@@ -120,6 +116,9 @@ def plot_with_plotly(results, separator_indices, loss_file):
 
 
 def plot_with_matplotlib(results, separator_indices):
+    import matplotlib.pyplot as plt
+    from matplotlib.ticker import MaxNLocator
+
     metric_names = list(results.keys())
     results_size = len(metric_names)
 

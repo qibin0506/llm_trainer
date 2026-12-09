@@ -1,4 +1,4 @@
-from typing import Tuple, List, Union, Optional, Dict, Any
+from typing import Tuple, List, Optional, Dict, Any
 from contextlib import nullcontext
 import gc
 import math
@@ -9,7 +9,7 @@ import torch.distributed as dist
 from torch.utils.data import Dataset
 import torch.nn as nn
 import torch.nn.functional as F
-from llm_model import LlmModel, VlmModel
+from llm_model import LlmModel
 
 from .base_trainer import BaseTrainer
 from .dataset import RLDataset
@@ -55,7 +55,7 @@ class ValueHead(nn.Linear):
 
 
 class ValueModel(nn.Module):
-    def __init__(self, base_model: Union[LlmModel, VlmModel], freeze_backbone: bool = False):
+    def __init__(self, base_model: LlmModel, freeze_backbone: bool = False):
         super().__init__()
         self.is_gradient_checkpointing = False
         self.base_model = base_model
@@ -867,8 +867,7 @@ class PPOTrainer(BaseTrainer):
             rollout_model = self._get_rollout_model_for_generation()
             if self.generation_service is not None:
                 service_output = self.generation_service(
-                    rollout_model, padded_prompt_ids, self.ppo_config.generate_config,
-                    'ppo', None, None
+                    rollout_model, padded_prompt_ids, self.ppo_config.generate_config, 'ppo'
                 )
 
                 completion_ids_list = service_output['completions']

@@ -25,8 +25,6 @@ class Tokenizer:
 
         self.text_system = '<system>'
 
-        self.text_image = '<image>'
-
         self.text_tool_call_start = '<tool_call>'
         self.text_tool_call_end = '</tool_call>'
 
@@ -48,7 +46,6 @@ class Tokenizer:
         self.answer_end = self.tokenizer.convert_tokens_to_ids(self.text_answer_end)
 
         self.system = self.tokenizer.convert_tokens_to_ids(self.text_system)
-        self.image = self.tokenizer.convert_tokens_to_ids(self.text_image)
 
         self.tool_call_start = self.tokenizer.convert_tokens_to_ids(self.text_tool_call_start)
         self.tool_call_end = self.tokenizer.convert_tokens_to_ids(self.text_tool_call_end)
@@ -178,7 +175,6 @@ class Tokenizer:
             self.text_answer_start: self.answer_start,
             self.text_answer_end: self.answer_end,
             self.text_system: self.system,
-            self.text_image: self.image,
             self.text_tool_call_start: self.tool_call_start,
             self.text_tool_call_end: self.tool_call_end,
             self.text_tool_response_start: self.tool_response_start,

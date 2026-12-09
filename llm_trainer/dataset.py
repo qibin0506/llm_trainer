@@ -1,5 +1,4 @@
 import pickle
-import csv
 import json
 
 import torch
@@ -7,7 +6,7 @@ from torch.utils.data import Dataset
 import numpy as np
 
 from .tools import TrainerTools
-from .utils import repeat_image_tok, _resolve_pad_token_id
+from .utils import _resolve_pad_token_id
 
 
 """
@@ -123,20 +122,14 @@ class SFTDataset(Dataset):
     def __init__(
             self,
             file_path,
-            block_size,
-            image_tags_file_path=None,
-            tokens_per_image=-1,
-            image_tok=None
+            block_size
     ):
         super().__init__()
         if block_size <= 0:
             raise ValueError(f"block_size must be > 0, got {block_size}")
 
         self.block_size = block_size
-        self.tokens_per_image = tokens_per_image
-        self.image_tok = image_tok
         self.input_ids = []
-        self.image_tags = []
         self.plain_text = False
 
         file_type = _get_file_type(file_path)
@@ -160,16 +153,6 @@ class SFTDataset(Dataset):
         else:
             raise ValueError(f"Unsupported file type for {file_path}")
 
-        if image_tags_file_path:
-            with open(image_tags_file_path, 'r') as f:
-                csv_reader = csv.reader(f)
-                for line in csv_reader:
-                    tags = [cell.strip() for cell in line if cell.strip()]
-                    self.image_tags.append(tags if tags else None)
-            assert len(self.image_tags) == len(self.input_ids), (
-                f"image_tags count ({len(self.image_tags)}) != input_ids count ({len(self.input_ids)})"
-            )
-
     def __len__(self):
         return len(self.input_ids)
 
@@ -184,48 +167,14 @@ class SFTDataset(Dataset):
         else:
             inputs = torch.tensor(inputs).long()
 
-        image_tok = self.image_tok if self.image_tok is not None else TrainerTools().tokenizer.image
-        image_tag = self.image_tags[item] if (self.image_tags and item < len(self.image_tags)) else None
-
-        has_valid_tpi = self.tokens_per_image is not None and self.tokens_per_image > 0
-        if has_valid_tpi and image_tok is not None and image_tag and (inputs == image_tok).any().item():
-            inputs, _ = repeat_image_tok(inputs, self.tokens_per_image, image_tok=image_tok)
-        else:
-            image_tag = None
-            if image_tok is not None and (inputs == image_tok).any().item():
-                inputs = inputs[inputs != image_tok]
-
         if len(inputs) > self.block_size:
             inputs = inputs[:self.block_size]
-
-        if has_valid_tpi and image_tok is not None and image_tag:
-            actual_img_tokens = (inputs == image_tok).sum().item()
-            if actual_img_tokens == 0:
-                image_tag = None
-            else:
-                max_tag_tokens = len(image_tag) * self.tokens_per_image if isinstance(image_tag, list) else self.tokens_per_image
-                valid_len = min(actual_img_tokens - (actual_img_tokens % self.tokens_per_image), max_tag_tokens)
-                if valid_len == 0:
-                    inputs = inputs[inputs != image_tok]
-                    image_tag = None
-                else:
-                    if actual_img_tokens != valid_len:
-                        # 移除末尾残缺或超出 image_tag 数量的 <image> token
-                        img_indices = (inputs == image_tok).nonzero(as_tuple=True)[0]
-                        to_remove_indices = img_indices[valid_len:]
-                        keep_mask = torch.ones_like(inputs, dtype=torch.bool)
-                        keep_mask[to_remove_indices] = False
-                        inputs = inputs[keep_mask]
-                    num_valid_images = valid_len // self.tokens_per_image
-                    if isinstance(image_tag, list):
-                        image_tag = image_tag[:num_valid_images]
 
         if inputs.numel() == 0:
             inputs = torch.tensor([_resolve_pad_token_id()], dtype=torch.long)
 
         return {
-            'inputs': inputs,
-            'image_tag': image_tag
+            'inputs': inputs
         }
 
 

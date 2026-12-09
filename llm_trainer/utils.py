@@ -289,85 +289,6 @@ def calc_position_ids(attention_mask: torch.Tensor) -> torch.Tensor:
     return position_ids
 
 
-def repeat_image_tok(
-        tokens: torch.Tensor,
-        tokens_per_image: Optional[int],
-        attention_mask: Optional[torch.Tensor] = None,
-        image_tok: Optional[int] = None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    # tokens_per_image=3 -> <image>...xxxx -> <image><image><image>...xxx
-    if image_tok is None:
-        image_tok = TrainerTools().tokenizer.image
-    if image_tok is None or tokens_per_image is None or tokens_per_image <= 1:
-        return tokens, attention_mask
-    mask = (tokens == image_tok)
-    if not mask.any():
-        return tokens, attention_mask
-
-    # 计算每个位置的重复次数：默认为1，image token 位置为 tokens_per_image
-    repeats = torch.ones_like(tokens, dtype=torch.long)
-    repeats[mask] = tokens_per_image
-
-    # 使用 repeat_interleave 进行高效扩展
-    new_tokens = torch.repeat_interleave(tokens, repeats, dim=0)
-
-    if attention_mask is not None:
-        # 对 mask 做同样的操作
-        new_mask = torch.repeat_interleave(attention_mask, repeats, dim=0)
-        return new_tokens, new_mask
-
-    return new_tokens, None
-
-
-def batch_repeat_image_tok(
-        tokens: torch.Tensor,
-        tokens_per_image: int,
-        attention_mask: Optional[torch.Tensor] = None,
-        image_tok: Optional[int] = None,
-) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
-    if len(tokens) == 0:
-        return tokens, attention_mask
-
-    new_tokens_list = []
-    new_masks_list = []
-    has_mask = attention_mask is not None
-    pad_id = _resolve_pad_token_id()
-
-    for i in range(len(tokens)):
-        token_seq = tokens[i]
-        mask_seq = attention_mask[i] if has_mask else None
-
-        if has_mask:
-            new_tok, new_mask = repeat_image_tok(token_seq, tokens_per_image, mask_seq, image_tok=image_tok)
-            new_tokens_list.append(new_tok)
-            new_masks_list.append(new_mask)
-        else:
-            new_tok, _ = repeat_image_tok(token_seq, tokens_per_image, image_tok=image_tok)
-            new_tokens_list.append(new_tok)
-
-    max_len = max(t.size(0) for t in new_tokens_list)
-    padded_tokens = []
-    padded_masks = []
-
-    for i, t in enumerate(new_tokens_list):
-        pad_size = max_len - t.size(0)
-        if pad_size > 0:
-            padded_tokens.append(F.pad(t, (pad_size, 0), value=pad_id))
-            if has_mask:
-                padded_masks.append(F.pad(new_masks_list[i], (pad_size, 0), value=0))
-        else:
-            padded_tokens.append(t)
-            if has_mask:
-                padded_masks.append(new_masks_list[i])
-
-    ret_tokens = torch.stack(padded_tokens, dim=0)
-    if has_mask:
-        ret_masks = torch.stack(padded_masks, dim=0)
-        return ret_tokens, ret_masks
-
-    return ret_tokens, None
-
-
 def build_left_pad_attention_mask(tokens: torch.Tensor, pad_token_id: Optional[int]) -> torch.Tensor:
     if pad_token_id is None:
         return torch.ones_like(tokens, dtype=torch.long)
@@ -400,11 +321,7 @@ def pretrain_collate_fn(batch_data):
 
 def get_sft_collate_fn(mask_prompt: bool):
     def sft_collate_fn(batch_data):
-        batch_train_data = []
-        image_tags = []
-        for item in batch_data:
-            batch_train_data.append(item['inputs'])
-            image_tags.append(item.get('image_tag'))
+        batch_train_data = [item['inputs'] for item in batch_data]
 
         pad_id = _resolve_pad_token_id()
         lengths = torch.tensor([len(x) for x in batch_train_data], dtype=torch.long)
@@ -421,7 +338,6 @@ def get_sft_collate_fn(mask_prompt: bool):
             'inputs': inputs,
             'labels': labels,
             'attention_mask': attention_mask,
-            'image_tags': image_tags,
             'has_padding': has_padding
         }
 

@@ -373,7 +373,6 @@ class BaseTrainer:
         with self._new_model_context(self.parallel_kwargs):
             model = self._new_model(self.train_config)
 
-        self._check_freeze_llm_model(model)
         self._check_add_fused_head(model)
 
         if self.train_config.is_gradient_checkpointing:
@@ -408,8 +407,6 @@ class BaseTrainer:
         return model, optim
 
     def _check_add_fused_head(self, model): ...
-
-    def _check_freeze_llm_model(self, model): ...
 
     def _config_optim(self, model, initial_lr):
         optim_config = self.train_config.optim_config
@@ -827,7 +824,6 @@ class BaseTrainer:
             model: torch.nn.Module,
             inputs: torch.Tensor,
             attention_mask: Optional[torch.Tensor],
-            pixel_values: Optional[torch.Tensor],
             labels: torch.Tensor,
             loss_denom: Optional[torch.Tensor] = None,
             has_padding: Optional[bool] = None,
@@ -837,7 +833,6 @@ class BaseTrainer:
             result = model(
                 inputs,
                 attention_mask=attention_mask,
-                pixel_values=pixel_values,
                 labels=labels,
                 fused_loss=True,
                 teacher_logits=teacher_logits,
@@ -852,7 +847,6 @@ class BaseTrainer:
             result = model(
                 inputs,
                 attention_mask=attention_mask,
-                pixel_values=pixel_values,
                 return_logits=self.return_logits,
                 has_padding=has_padding,
             )
@@ -973,9 +967,6 @@ class BaseTrainer:
 
         return self.eval_prompts[self.eval_idx]
 
-    def _get_eval_pixel_values_and_tokens_count(self, eval_idx):
-        return None, None
-
     def _log(self, keys: Dict[str, Any], values: Dict[str, Any]):
         """
         格式：keys_key1: keys_value1, keys_key2: keys_value2 -> values_key1: values_value1, values_key2: values_value2
@@ -1011,33 +1002,10 @@ class BaseTrainer:
         if eval_prompt is None:
             return
 
-        img_load_error: Optional[BaseException] = None
-        img_load_error_msg: Optional[str] = None
-        eval_pixel_values, tokens_per_image = None, None
-        if TrainerTools().parallel.is_main_process:
-            try:
-                eval_pixel_values, tokens_per_image = self._get_eval_pixel_values_and_tokens_count(self.eval_idx)
-            except Exception as e:
-                img_load_error = e
-                img_load_error_msg = f"{type(e).__name__}: {e}"
-        if TrainerTools().parallel.world_size > 1 and dist.is_available() and dist.is_initialized():
-            err_list = [img_load_error_msg]
-            dist.broadcast_object_list(err_list, src=0)
-            img_load_error_msg = err_list[0]
-        if img_load_error is not None:
-            raise img_load_error
-        if img_load_error_msg is not None:
-            raise RuntimeError(f"Eval image loading failed on rank 0: {img_load_error_msg}")
-
-        if tokens_per_image is None:
-            tokens_per_image = -1
-            eval_pixel_values = None
-
         if self.generation_service is not None:
             tokens = torch.tensor(TrainerTools().tokenizer.encode(eval_prompt), dtype=torch.long).unsqueeze(0)
             service_output = self.generation_service(
-                self.train_model, tokens, self.train_config.eval_config,
-                'eval', eval_pixel_values, tokens_per_image
+                self.train_model, tokens, self.train_config.eval_config, 'eval'
             )
             response_ids = service_output['completions']
 
@@ -1071,8 +1039,6 @@ class BaseTrainer:
                                     repetition_penalty=self.train_config.eval_config.repetition_penalty,
                                     exclude_penalty_tokens=self.train_config.eval_config.exclude_penalty_tokens,
                                     suppress_tokens=self.train_config.eval_config.suppress_tokens,
-                                    pixel_values=eval_pixel_values,
-                                    tokens_per_image=tokens_per_image,
                                     device=TrainerTools().parallel.device
                                 )
 
@@ -1136,9 +1102,6 @@ class BaseTrainer:
             stacked_losses.div_(TrainerTools().parallel.world_size)
 
         return stacked_losses.detach().cpu().tolist()
-
-    def _get_pixel_values(self, batch_data):
-        return None
 
     def _calc_attention_mask(self, inputs):
         pad_id = TrainerTools().tokenizer.pad
@@ -1249,7 +1212,6 @@ class BaseTrainer:
 
                         try:
                             inputs, labels = inputs.to(TrainerTools().parallel.device), labels.to(TrainerTools().parallel.device)
-                            pixel_values = self._get_pixel_values(batch_data)
 
                             attention_mask = batch_data.get('attention_mask', None)
                             if attention_mask is not None:
@@ -1262,7 +1224,6 @@ class BaseTrainer:
                                     self.train_model,
                                     inputs,
                                     attention_mask,
-                                    pixel_values,
                                     labels,
                                     loss_denom=loss_denom,
                                     has_padding=has_padding,
@@ -1373,7 +1334,6 @@ class BaseTrainer:
                     del total_loss_unscaled
                     del ce_loss
                     del aux_loss
-                    del pixel_values
                 except (NameError, UnboundLocalError): ...
 
                 if hasattr(TrainerTools().parallel, '_sampler'):

@@ -1,10 +1,10 @@
 from typing import Union, Optional, List
 
 import torch
-from llm_model import LlmModel, VlmModel, KVCache
+from llm_model import LlmModel, KVCache
 
 from .tools import TrainerTools
-from .utils import autocast, batch_repeat_image_tok, calc_position_ids, build_left_pad_attention_mask
+from .utils import autocast, calc_position_ids, build_left_pad_attention_mask
 
 
 def _find_longest_common_prefix(tokens: torch.Tensor) -> int:
@@ -34,31 +34,6 @@ def _filter_valid_token_ids(token_ids: Optional[List[Optional[int]]], vocab_size
         t for t in token_ids
         if isinstance(t, int) and not isinstance(t, bool) and 0 <= t < vocab_size
     ]
-
-
-def _resolve_vlm_image_tok(model: Optional[torch.nn.Module]) -> Optional[int]:
-    image_tok_id = None
-    if model is not None and hasattr(model, "vlm_config"):
-        image_tok_id = getattr(model.vlm_config, "image_tok", None)
-    if image_tok_id is None:
-        image_tok_id = getattr(TrainerTools().tokenizer, "image", None)
-    return image_tok_id
-
-
-def _append_vlm_image_suppress_token(
-        model: torch.nn.Module,
-        suppress_tokens: Optional[List[int]]
-) -> Optional[List[int]]:
-    if not isinstance(model, VlmModel):
-        return suppress_tokens
-    image_tok_id = _resolve_vlm_image_tok(model)
-    if image_tok_id is None:
-        return suppress_tokens
-    if suppress_tokens is None:
-        return [image_tok_id]
-    if image_tok_id not in suppress_tokens:
-        return list(suppress_tokens) + [image_tok_id]
-    return suppress_tokens
 
 
 def _repetition_penalty_warper(
@@ -205,8 +180,6 @@ def _generate(
         top_p: Optional[float],
         repetition_penalty: Optional[float] = 1.0,
         exclude_penalty_tokens: Optional[List[int]] = None,
-        pixel_values: Optional[torch.Tensor] = None,
-        tokens_per_image: int = -1,
         suppress_tokens: Optional[List[int]] = None,
         device: Union[str, torch.device, int]
 ):
@@ -243,12 +216,6 @@ def _generate(
 
     assert tokens.shape[0] == 1
 
-    suppress_tokens = _append_vlm_image_suppress_token(model, suppress_tokens)
-
-    if isinstance(model, VlmModel):
-        vlm_image_tok = _resolve_vlm_image_tok(model)
-        tokens, _ = batch_repeat_image_tok(tokens, tokens_per_image, image_tok=vlm_image_tok)
-
     pad_token_id = TrainerTools().tokenizer.pad
     end_token_id = TrainerTools().tokenizer.end
     fill_pad_id = pad_token_id if pad_token_id is not None else (end_token_id if end_token_id is not None else 0)
@@ -261,9 +228,6 @@ def _generate(
     # Prompt Length + Max Generation Length
     total_capacity = prompt_len + max_new_tokens
     kv_cache = KVCache(max_capacity=total_capacity)
-
-    if pixel_values is not None:
-        pixel_values = pixel_values.to(device)
 
     # 提前分配流式生成的全局大 Buffer
     full_sequence_buffer = torch.full(
@@ -296,7 +260,6 @@ def _generate(
                 'position_ids': current_position_ids,
                 'past_key_values': kv_cache,
                 'use_cache': True,
-                'pixel_values': pixel_values if i == 0 else None,
             }
             if isinstance(model, LlmModel):
                 forward_kwargs['logits_to_keep'] = 1
@@ -371,8 +334,6 @@ def _streaming_generate(
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = 1.0,
         exclude_penalty_tokens: Optional[List[int]] = None,
-        pixel_values: Optional[torch.Tensor] = None,
-        tokens_per_image: int = -1,
         suppress_tokens: Optional[List[int]] = None,
         device: Union[str, torch.device, int] = None
 ):
@@ -393,8 +354,6 @@ def _streaming_generate(
         top_p=top_p,
         repetition_penalty=repetition_penalty,
         exclude_penalty_tokens=exclude_penalty_tokens,
-        pixel_values=pixel_values,
-        tokens_per_image=tokens_per_image,
         suppress_tokens=suppress_tokens,
         device=device
     )
@@ -413,8 +372,6 @@ def streaming_generate(
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = 1.0,
         exclude_penalty_tokens: Optional[List[int]] = None,
-        pixel_values: Optional[torch.Tensor] = None,
-        tokens_per_image: int = -1,
         suppress_tokens: Optional[List[int]] = None,
         device: Union[str, torch.device, int] = None,
         return_token: bool = False
@@ -428,8 +385,6 @@ def streaming_generate(
         top_p=top_p,
         repetition_penalty=repetition_penalty,
         exclude_penalty_tokens=exclude_penalty_tokens,
-        pixel_values=pixel_values,
-        tokens_per_image=tokens_per_image,
         suppress_tokens=suppress_tokens,
         device=device
     )
@@ -452,8 +407,6 @@ def generate(
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = 1.0,
         exclude_penalty_tokens: Optional[List[int]] = None,
-        pixel_values: Optional[torch.Tensor] = None,
-        tokens_per_image: int = -1,
         suppress_tokens: Optional[List[int]] = None,
         device: Union[str, torch.device, int] = None,
         return_token: bool = False
@@ -468,8 +421,6 @@ def generate(
         repetition_penalty=repetition_penalty,
         exclude_penalty_tokens=exclude_penalty_tokens,
         suppress_tokens=suppress_tokens,
-        pixel_values=pixel_values,
-        tokens_per_image=tokens_per_image,
         device=device
     )
 
@@ -494,8 +445,6 @@ def batch_generate(
         top_p: Optional[float] = None,
         repetition_penalty: Optional[float] = 1.0,
         exclude_penalty_tokens: Optional[List[int]] = None,
-        pixel_values: Optional[torch.Tensor] = None,
-        tokens_per_image: int = -1,
         suppress_tokens: Optional[List[int]] = None,
         suppress_pad_token: bool = True,
         device: Union[str, torch.device, int],
@@ -517,8 +466,6 @@ def batch_generate(
         elif pad_token_id not in suppress_tokens:
             suppress_tokens = list(suppress_tokens) + [pad_token_id]
 
-    suppress_tokens = _append_vlm_image_suppress_token(model, suppress_tokens)
-
     special_tokens = [
         t for t in TrainerTools().tokenizer.get_special_tokens_dict().values()
         if t is not None
@@ -539,15 +486,6 @@ def batch_generate(
     tokens = tokens.to(device)
     attention_mask = attention_mask.to(device)
 
-    if isinstance(model, VlmModel):
-        vlm_image_tok = _resolve_vlm_image_tok(model)
-        tokens, attention_mask = batch_repeat_image_tok(
-            tokens, tokens_per_image, attention_mask, image_tok=vlm_image_tok
-        )
-
-    if pixel_values is not None:
-        pixel_values = pixel_values.to(device)
-
     orig_tokens = tokens.clone()
     full_attention_mask = attention_mask.clone()
 
@@ -558,7 +496,7 @@ def batch_generate(
     prompt_len = orig_tokens.shape[1]
 
     group_size = 1
-    if pixel_values is None and batch_size > 1:
+    if batch_size > 1:
         for i in range(1, batch_size):
             if torch.equal(orig_tokens[0], orig_tokens[i]) and torch.equal(full_attention_mask[0], full_attention_mask[i]):
                 group_size += 1
@@ -603,7 +541,7 @@ def batch_generate(
     prefilled_len = 0
     has_prompt_padding = (full_attention_mask_buffer[:, :prompt_len] == 0).any().item()
 
-    if auto_prefix_cache and max_new_tokens > 0 and (not has_prompt_padding) and pixel_values is None and batch_size > 1:
+    if auto_prefix_cache and max_new_tokens > 0 and (not has_prompt_padding) and batch_size > 1:
         common_len = _find_longest_common_prefix(orig_tokens)
         common_len = min(common_len, prompt_len - 1)
 
@@ -617,7 +555,6 @@ def batch_generate(
                 'position_ids': prefix_pos,
                 'past_key_values': kv_cache,
                 'use_cache': True,
-                'pixel_values': None,
             }
             if isinstance(model, LlmModel):
                 prefix_kwargs['return_logits'] = False
@@ -656,7 +593,6 @@ def batch_generate(
                         'position_ids': unique_position_ids,
                         'past_key_values': kv_cache,
                         'use_cache': True,
-                        'pixel_values': None,
                     }
                     if is_llm_model:
                         step_kwargs['logits_to_keep'] = 1
@@ -669,7 +605,6 @@ def batch_generate(
                         'position_ids': current_position_ids,
                         'past_key_values': kv_cache,
                         'use_cache': True,
-                        'pixel_values': pixel_values if i == 0 else None,
                     }
                     if is_llm_model:
                         step_kwargs['logits_to_keep'] = 1

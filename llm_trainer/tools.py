@@ -147,12 +147,12 @@ def _extract_submodel_weights_from_ppo(ppo_weights: dict, sub_prefix: str) -> di
 
 
 def extract_policy_weights_from_ppo(model_config, ppo_weights):
-    """从 PPO 联合权重中按前缀提取 Policy 模型权重（兼容 LLM 与 VLM，无需实例化模型）。"""
+    """从 PPO 联合权重中按前缀提取 Policy 模型权重（无需实例化模型）。"""
     return _extract_submodel_weights_from_ppo(ppo_weights, 'policy_model.')
 
 
 def extract_value_weights_from_ppo(model_config, ppo_weights):
-    """从 PPO 联合权重中按前缀提取 Value 模型权重（兼容 LLM 与 VLM，无需实例化模型）。"""
+    """从 PPO 联合权重中按前缀提取 Value 模型权重（无需实例化模型）。"""
     return _extract_submodel_weights_from_ppo(ppo_weights, 'value_model.')
 
 

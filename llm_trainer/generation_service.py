@@ -14,8 +14,6 @@
 """
 
 from typing import Optional, Mapping, Tuple, Protocol, Dict, Any, List
-import copy
-from dataclasses import replace
 import gc
 import time
 import concurrent.futures
@@ -24,19 +22,18 @@ from contextlib import contextmanager
 
 import torch
 import torch.distributed as dist
-from llm_model import LlmModel, ModelConfig, VLMConfig, VlmModel
+from llm_model import LlmModel, ModelConfig
 
 from .tools import TrainerTools
 from .train_configs import GenerateConfig
 from .utils import (
     get_dtype,
     empty_cache,
-    batch_repeat_image_tok,
     build_completion_mask,
     build_left_pad_attention_mask
 )
 from .generate_utils import batch_generate, generate
-from .partition_utils import get_full_state_dict_on_rank0, unwrap_model,  unwrap_model_for_generation
+from .partition_utils import get_full_state_dict_on_rank0, unwrap_model, unwrap_model_for_generation
 
 
 def _build_gen_model(
@@ -44,17 +41,9 @@ def _build_gen_model(
         generation_device: str,
         dtype: Optional[torch.dtype] = None,
 ) -> torch.nn.Module:
-    """构建独立推理模型副本；VLM 模式下深拷贝 nn.Module 类型的 vision_tower，防止与训练模型共享参数实例导致 ZeRO-3 切分或设备冲突。"""
+    """构建独立推理模型副本。"""
     target_dtype = dtype if dtype is not None else get_dtype()
-    if isinstance(model_config, VLMConfig):
-        if isinstance(model_config.vision_tower, torch.nn.Module):
-            isolated_config = replace(model_config, vision_tower=copy.deepcopy(model_config.vision_tower))
-            isolated_config._num_kv_heads_explicit = getattr(model_config, "_num_kv_heads_explicit", False)
-        else:
-            isolated_config = model_config
-        gen_model = VlmModel(isolated_config).to(generation_device, target_dtype)
-    else:
-        gen_model = LlmModel(model_config).to(generation_device, target_dtype)
+    gen_model = LlmModel(model_config).to(generation_device, target_dtype)
     gen_model.eval()
     for param in gen_model.parameters():
         param.requires_grad = False
@@ -74,71 +63,6 @@ def _resolve_generation_device(generation_device_mapping: Optional[Mapping[str, 
     raise KeyError(
         f"Current device '{cur_dev}' not found in generation_device_mapping keys "
         f"{list(generation_device_mapping.keys())}."
-    )
-
-
-def _resolve_vlm_image_tok(gen_model: Optional[torch.nn.Module]) -> Optional[int]:
-    image_tok = None
-    if gen_model is not None and hasattr(gen_model, "vlm_config"):
-        image_tok = getattr(gen_model.vlm_config, "image_tok", None)
-    if image_tok is None:
-        image_tok = getattr(TrainerTools().tokenizer, "image", None)
-    return image_tok
-
-
-def _compute_image_counts_per_sample(
-        prompts: torch.Tensor,
-        gen_model: Optional[torch.nn.Module],
-        tokens_per_image: Optional[int],
-        already_expanded: bool = True,
-) -> Optional[List[int]]:
-    """按样本统计实际包含的图像张数，用于根据前缀和精确切片 pixel_values。"""
-    image_tok = _resolve_vlm_image_tok(gen_model)
-    if image_tok is None:
-        return None
-
-    raw_counts = (prompts == image_tok).sum(dim=1).cpu().tolist()
-    if already_expanded:
-        effective_tpi = tokens_per_image if (tokens_per_image is not None and tokens_per_image > 0) else None
-        if effective_tpi is None and gen_model is not None and hasattr(gen_model, "vlm_config"):
-            effective_tpi = getattr(gen_model.vlm_config, "tokens_per_image", None)
-        if effective_tpi is not None and effective_tpi > 1:
-            return [c // effective_tpi for c in raw_counts]
-    return raw_counts
-
-
-def _slice_pixel_values_by_indices(
-        pixel_values: Optional[torch.Tensor],
-        img_counts: Optional[List[int]],
-        indices: List[int],
-) -> Optional[torch.Tensor]:
-    """按每条样本的图像张数前缀和，从紧凑拼接的 pixel_values 中精确提取 indices 对应的图像子集。"""
-    if pixel_values is None or not indices:
-        return None
-    if img_counts is None:
-        if pixel_values.shape[0] >= max(indices) + 1:
-            return pixel_values[indices]
-        return pixel_values
-
-    offsets = [0]
-    for c in img_counts:
-        offsets.append(offsets[-1] + c)
-
-    if offsets[-1] == pixel_values.shape[0]:
-        slices = []
-        for idx in indices:
-            s, e = offsets[idx], offsets[idx + 1]
-            if e > s:
-                slices.append(pixel_values[s:e])
-        if not slices:
-            return None
-        return torch.cat(slices, dim=0)
-
-    if pixel_values.shape[0] == len(img_counts):
-        return pixel_values[indices]
-    raise ValueError(
-        f"pixel_values count ({pixel_values.shape[0]}) does not match expected total image count ({offsets[-1]}) "
-        f"or batch size ({len(img_counts)})"
     )
 
 
@@ -329,7 +253,7 @@ class SyncCentralGenerationService(GenerationServiceBase):
         初始化中心化集中式生成服务。
 
         Args:
-            model_config (ModelConfig): 模型结构配置对象（ModelConfig 或 VLMConfig），用于构建 Rank 0 推理模型。
+            model_config (ModelConfig): 模型结构配置对象，用于构建 Rank 0 推理模型。
             generation_device (str): Rank 0 上执行生成任务的目标设备（例如 'cuda:0' 或独立推理卡 'cuda:1'）。
             dtype (Optional[torch.dtype], optional): 推理副本的数据类型，默认 None 时使用 get_dtype()。
         """
@@ -348,8 +272,6 @@ class SyncCentralGenerationService(GenerationServiceBase):
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
             task_type: str,
-            pixel_values: Optional[torch.Tensor] = None,
-            tokens_per_image: Optional[int] = -1
     ) -> Dict[str, Any]:
         """
         执行集中式单卡推理生成。
@@ -359,8 +281,6 @@ class SyncCentralGenerationService(GenerationServiceBase):
             prompt_ids (torch.Tensor): 本地 Rank 待生成的输入 Prompt Token IDs，形状为 [batch_size, seq_len]。
             generate_config (GenerateConfig): 生成超参数配置（max_new_tokens, temperature, top_p, top_k 等）。
             task_type (str): 调用任务上下文（如 'eval', 'ppo', 'grpo'）。若为 'eval' 则仅处理 Rank 0 避免重复。
-            pixel_values (Optional[torch.Tensor], optional): 多模态图像特征张量，仅 VLM 场景有效。
-            tokens_per_image (Optional[int], optional): 单张图像对应的虚拟 Token 数量，仅 VLM 场景有效。
 
         Returns:
             Dict[str, Any]:
@@ -378,15 +298,11 @@ class SyncCentralGenerationService(GenerationServiceBase):
             prompt_ids = prompt_ids.unsqueeze(0)
         local_prompts = prompt_ids.cpu().tolist()
         gathered_prompts = [None for _ in range(self.world_size)]
-        local_pixel_values = pixel_values.detach().cpu() if pixel_values is not None else None
-        gathered_pixel_values = [None for _ in range(self.world_size)]
 
         if self.world_size > 1:
             dist.all_gather_object(gathered_prompts, local_prompts)
-            dist.all_gather_object(gathered_pixel_values, local_pixel_values)
         else:
             gathered_prompts[0] = local_prompts
-            gathered_pixel_values[0] = local_pixel_values
 
         gathered_results = [[] for _ in range(self.world_size)]
         gen_error: Optional[BaseException] = None
@@ -397,7 +313,6 @@ class SyncCentralGenerationService(GenerationServiceBase):
                 pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
                 for target_rank in range(self.world_size):
                     target_prompts = gathered_prompts[target_rank]
-                    target_pixel_values = gathered_pixel_values[target_rank]
 
                     if task_type == 'eval' and target_rank != 0:
                         gathered_results[target_rank] = []
@@ -409,25 +324,6 @@ class SyncCentralGenerationService(GenerationServiceBase):
 
                     target_prompts_tensor = torch.tensor(target_prompts, dtype=torch.long, device=self.generation_device)
                     attention_mask = build_left_pad_attention_mask(target_prompts_tensor, pad_token_id)
-
-                    orig_tpi = tokens_per_image
-                    did_expand = False
-                    if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
-                        vlm_image_tok = _resolve_vlm_image_tok(self.gen_model)
-                        if vlm_image_tok is not None:
-                            target_prompts_tensor, attention_mask = batch_repeat_image_tok(
-                                target_prompts_tensor, tokens_per_image, attention_mask, image_tok=vlm_image_tok
-                            )
-                            did_expand = True
-
-                    img_counts = None
-                    if target_pixel_values is not None:
-                        img_counts = _compute_image_counts_per_sample(
-                            target_prompts_tensor,
-                            self.gen_model,
-                            orig_tpi,
-                            already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
-                        )
 
                     max_new_tokens = max(generate_config.max_new_tokens, 1)
                     completions = []
@@ -441,10 +337,6 @@ class SyncCentralGenerationService(GenerationServiceBase):
                         chunk_prompts = target_prompts_tensor[chunk_start: chunk_end]
                         chunk_mask = attention_mask[chunk_start: chunk_end]
 
-                        chunk_pixel_values = _slice_pixel_values_by_indices(
-                            target_pixel_values, img_counts, list(range(chunk_start, chunk_end))
-                        )
-
                         out_ids, _ = batch_generate(
                             model=self.gen_model,
                             tokens=chunk_prompts,
@@ -456,8 +348,6 @@ class SyncCentralGenerationService(GenerationServiceBase):
                             repetition_penalty=generate_config.repetition_penalty,
                             exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
                             suppress_tokens=generate_config.suppress_tokens,
-                            pixel_values=chunk_pixel_values,
-                            tokens_per_image=-1,
                             device=self.generation_device,
                             return_logits=False,
                             auto_prefix_cache=generate_config.auto_prefix_cache
@@ -514,7 +404,7 @@ class ParallelGenerationService(GenerationServiceBase):
         初始化分布式多卡并行生成服务。
 
         Args:
-            model_config (ModelConfig): 模型结构配置对象（ModelConfig 或 VLMConfig），用于构建各卡本地的纯净推理副本。
+            model_config (ModelConfig): 模型结构配置对象，用于构建各卡本地的纯净推理副本。
             generation_device_mapping (Optional[Mapping[str, str]], optional):
                 训练卡设备到生成卡设备的映射字典。例如 `{"cuda:0": "cuda:2", "cuda:1": "cuda:3"}`。
                 若为 None，则默认各卡在本地相同的训练设备上执行生成。
@@ -531,8 +421,6 @@ class ParallelGenerationService(GenerationServiceBase):
             model: torch.nn.Module,
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
-            pixel_values: Optional[torch.Tensor] = None,
-            tokens_per_image: Optional[int] = -1
     ) -> List[List[int]]:
         """
         评测阶段的单样本/批次生成（内部方法）。
@@ -542,8 +430,6 @@ class ParallelGenerationService(GenerationServiceBase):
             model (torch.nn.Module): 当前训练模型。
             prompt_ids (torch.Tensor): 输入 Prompt Token IDs。
             generate_config (GenerateConfig): 生成超参数配置。
-            pixel_values (Optional[torch.Tensor], optional): 多模态特征张量。
-            tokens_per_image (Optional[int], optional): 单张图像虚拟 Token 数。
 
         Returns:
             List[List[int]]: 生成完成的 Token ID 列表。
@@ -570,17 +456,6 @@ class ParallelGenerationService(GenerationServiceBase):
                     )
                     attention_mask = build_left_pad_attention_mask(local_prompts_tensor, pad_token_id)
 
-                    if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
-                        vlm_image_tok = _resolve_vlm_image_tok(self.gen_model)
-                        if vlm_image_tok is not None:
-                            local_prompts_tensor, attention_mask = batch_repeat_image_tok(
-                                local_prompts_tensor, tokens_per_image, attention_mask, image_tok=vlm_image_tok
-                            )
-                            tokens_per_image = -1
-
-                    if pixel_values is not None:
-                        pixel_values = pixel_values.to(self.generation_device)
-
                     max_new_tokens = max(generate_config.max_new_tokens, 1)
                     with torch.no_grad():
                         out_ids, _ = batch_generate(
@@ -594,8 +469,6 @@ class ParallelGenerationService(GenerationServiceBase):
                             repetition_penalty=generate_config.repetition_penalty,
                             exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
                             suppress_tokens=generate_config.suppress_tokens,
-                            pixel_values=pixel_values,
-                            tokens_per_image=tokens_per_image,
                             auto_prefix_cache=generate_config.auto_prefix_cache,
                             device=self.generation_device,
                             return_logits=False,
@@ -624,8 +497,6 @@ class ParallelGenerationService(GenerationServiceBase):
             model: torch.nn.Module,
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
-            pixel_values: Optional[torch.Tensor] = None,
-            tokens_per_image: Optional[int] = -1
     ) -> List[List[int]]:
         """
         强化学习采样阶段的分块批量并行生成（内部方法）。
@@ -635,8 +506,6 @@ class ParallelGenerationService(GenerationServiceBase):
             model (torch.nn.Module): 当前训练模型。
             prompt_ids (torch.Tensor): 输入 Prompt Token IDs。
             generate_config (GenerateConfig): 生成超参数配置。
-            pixel_values (Optional[torch.Tensor], optional): 多模态特征张量。
-            tokens_per_image (Optional[int], optional): 单张图像虚拟 Token 数。
 
         Returns:
             List[List[int]]: 本地批次各样本生成的 Completion Token ID 序列列表。
@@ -657,26 +526,6 @@ class ParallelGenerationService(GenerationServiceBase):
         pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
         attention_mask = build_left_pad_attention_mask(local_prompts_tensor, pad_token_id)
 
-        orig_tpi = tokens_per_image
-        did_expand = False
-        if isinstance(self.gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
-            from .utils import batch_repeat_image_tok
-            vlm_image_tok = _resolve_vlm_image_tok(self.gen_model)
-            if vlm_image_tok is not None:
-                local_prompts_tensor, attention_mask = batch_repeat_image_tok(
-                    local_prompts_tensor, tokens_per_image, attention_mask, image_tok=vlm_image_tok
-                )
-                tokens_per_image = -1
-                did_expand = True
-        img_counts = None
-        if pixel_values is not None:
-            img_counts = _compute_image_counts_per_sample(
-                local_prompts_tensor,
-                self.gen_model,
-                orig_tpi,
-                already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
-            )
-
         max_new_tokens = max(generate_config.max_new_tokens, 1)
         completions = []
 
@@ -689,10 +538,6 @@ class ParallelGenerationService(GenerationServiceBase):
             chunk_prompts = local_prompts_tensor[chunk_start: chunk_end]
             chunk_mask = attention_mask[chunk_start: chunk_end]
 
-            chunk_pixel_values = _slice_pixel_values_by_indices(
-                pixel_values, img_counts, list(range(chunk_start, chunk_end))
-            )
-
             out_ids, _ = batch_generate(
                 model=self.gen_model,
                 tokens=chunk_prompts,
@@ -704,8 +549,6 @@ class ParallelGenerationService(GenerationServiceBase):
                 repetition_penalty=generate_config.repetition_penalty,
                 exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
                 suppress_tokens=generate_config.suppress_tokens,
-                pixel_values=chunk_pixel_values,
-                tokens_per_image=tokens_per_image,
                 device=self.generation_device,
                 return_logits=False,
                 auto_prefix_cache=generate_config.auto_prefix_cache
@@ -722,8 +565,6 @@ class ParallelGenerationService(GenerationServiceBase):
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
             task_type: str,
-            pixel_values: Optional[torch.Tensor] = None,
-            tokens_per_image: Optional[int] = -1
     ) -> Dict[str, Any]:
         """
         执行分布式多卡并行生成。
@@ -733,8 +574,6 @@ class ParallelGenerationService(GenerationServiceBase):
             prompt_ids (torch.Tensor): 本地批次的 Prompt Token IDs。
             generate_config (GenerateConfig): 生成超参数配置。
             task_type (str): 调用任务上下文（'eval', 'ppo', 'grpo' 等）。
-            pixel_values (Optional[torch.Tensor], optional): 多模态图像特征。
-            tokens_per_image (Optional[int], optional): 单张图像虚拟 Token 数量。
 
         Returns:
             Dict[str, Any]:
@@ -742,11 +581,11 @@ class ParallelGenerationService(GenerationServiceBase):
         """
         if task_type == 'eval':
             return {
-                'completions': self._eval(model, prompt_ids, generate_config, pixel_values, tokens_per_image)
+                'completions': self._eval(model, prompt_ids, generate_config)
             }
 
         return {
-            'completions': self._generate(model, prompt_ids, generate_config, pixel_values, tokens_per_image)
+            'completions': self._generate(model, prompt_ids, generate_config)
         }
 
 
@@ -963,8 +802,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             model: torch.nn.Module,
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
-            pixel_values: Optional[torch.Tensor] = None,
-            tokens_per_image: Optional[int] = -1
     ) -> Dict[str, Any]:
         """
         专用于 BaseTrainer._eval 阶段的纯文本生成，绝不触发 self.env_step 环境交互。
@@ -974,8 +811,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             model (torch.nn.Module): 当前训练模型。
             prompt_ids (torch.Tensor): 输入 Prompt Token IDs。
             generate_config (GenerateConfig): 生成超参数配置。
-            pixel_values (Optional[torch.Tensor], optional): 多模态图像特征。
-            tokens_per_image (Optional[int], optional): 单张图像虚拟 Token 数量。
 
         Returns:
             Dict[str, Any]: 评测结果字典，包含 completions, dones, generation_masks 与 feedbacks。
@@ -993,17 +828,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                     if prompt_ids.dim() == 1:
                         prompt_ids = prompt_ids.unsqueeze(0)
                     if prompt_ids.numel() > 0:
-                        if pixel_values is not None:
-                            pixel_values = pixel_values.to(gen_device)
-
                         attention_mask = build_left_pad_attention_mask(prompt_ids, pad_token_id)
-                        if isinstance(gen_model, VlmModel) and tokens_per_image is not None and tokens_per_image > 1:
-                            vlm_image_tok = _resolve_vlm_image_tok(gen_model)
-                            if vlm_image_tok is not None:
-                                prompt_ids, attention_mask = batch_repeat_image_tok(
-                                    prompt_ids, tokens_per_image, attention_mask, image_tok=vlm_image_tok
-                                )
-                                tokens_per_image = -1
                         prompt_len = prompt_ids.shape[1]
                         max_new_tokens = max(generate_config.max_new_tokens, 1)
 
@@ -1019,8 +844,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                             exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
                             suppress_tokens=generate_config.suppress_tokens,
                             device=gen_device,
-                            pixel_values=pixel_values,
-                            tokens_per_image=tokens_per_image,
                             auto_prefix_cache=generate_config.auto_prefix_cache,
                             return_logits=False
                         )
@@ -1057,8 +880,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
             task_type: str,
-            pixel_values: Optional[torch.Tensor] = None,
-            tokens_per_image: Optional[int] = -1
     ) -> Dict[str, Any]:
         """
         多轮强化学习生成服务的完整 Rollout 驱动主流程。
@@ -1069,8 +890,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             prompt_ids (torch.Tensor): 本地批次的 Prompt Token IDs，形状为 [batch_size, seq_len]。
             generate_config (GenerateConfig): 生成解码控制配置（如 temp, top_p, top_k 等）。
             task_type (str): 调用任务上下文（如 'eval', 'ppo', 'grpo'）。
-            pixel_values (Optional[torch.Tensor], optional): 多模态图像特征张量。
-            tokens_per_image (Optional[int], optional): 单张图像虚拟 Token 数量。
 
         Returns:
             Dict[str, Any]:
@@ -1084,8 +903,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                 model=model,
                 prompt_ids=prompt_ids,
                 generate_config=generate_config,
-                pixel_values=pixel_values,
-                tokens_per_image=tokens_per_image
             )
 
         tokenizer = TrainerTools().tokenizer
@@ -1096,36 +913,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
             prompt_ids = prompt_ids.to(gen_device)
             if prompt_ids.dim() == 1:
                 prompt_ids = prompt_ids.unsqueeze(0)
-            if pixel_values is not None:
-                pixel_values = pixel_values.to(gen_device)
-
-            orig_tpi = tokens_per_image
-            did_expand = False
-            is_vlm = isinstance(gen_model, VlmModel)
-            if is_vlm:
-                image_tok_id = _resolve_vlm_image_tok(gen_model)
-            else:
-                image_tok_id = None
-            effective_suppress_tokens = list(generate_config.suppress_tokens) if generate_config.suppress_tokens else []
-            if is_vlm and image_tok_id is not None and image_tok_id not in effective_suppress_tokens:
-                effective_suppress_tokens.append(image_tok_id)
-            effective_suppress_tokens = effective_suppress_tokens if effective_suppress_tokens else None
-
-            if is_vlm and tokens_per_image is not None and tokens_per_image > 1 and image_tok_id is not None:
-                from .utils import batch_repeat_image_tok
-                init_mask = build_left_pad_attention_mask(prompt_ids, pad_token_id)
-                prompt_ids, _ = batch_repeat_image_tok(prompt_ids, tokens_per_image, init_mask, image_tok=image_tok_id)
-                tokens_per_image = -1
-                did_expand = True
-
-            img_counts = None
-            if pixel_values is not None:
-                img_counts = _compute_image_counts_per_sample(
-                    prompt_ids,
-                    gen_model,
-                    orig_tpi,
-                    already_expanded=did_expand or (orig_tpi is None or orig_tpi <= 1),
-                )
 
             batch_size = prompt_ids.shape[0]
             current_prompts = prompt_ids
@@ -1164,8 +951,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                     active_prompts = torch.tensor([[pad_token_id]], dtype=torch.long, device=gen_device)
                     attention_mask = torch.ones((1, 1), dtype=torch.long, device=gen_device)
                     local_remaining_max_tokens = 1
-                    active_pixel_values = None
-                    active_img_counts = None
                     cur_prompt_len = 1
                 else:
                     active_prompts = current_prompts[active_indices]
@@ -1176,10 +961,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         active_prompts = active_prompts[:, first_valid_idx[0]:]
 
                     cur_prompt_len = active_prompts.shape[1]
-                    active_pixel_values = _slice_pixel_values_by_indices(
-                        pixel_values, img_counts, active_indices
-                    )
-                    active_img_counts = [img_counts[i] for i in active_indices] if img_counts is not None else None
 
                     attention_mask = build_left_pad_attention_mask(active_prompts, pad_token_id)
 
@@ -1205,9 +986,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         chunk_end = min(chunk_start + actual_chunk_size, active_prompts.shape[0])
                         chunk_prompts = active_prompts[chunk_start: chunk_end]
                         chunk_mask = attention_mask[chunk_start: chunk_end]
-                        chunk_pixel_values = _slice_pixel_values_by_indices(
-                            active_pixel_values, active_img_counts, list(range(chunk_start, chunk_end))
-                        )
 
                         chunk_out, _ = batch_generate(
                             model=gen_model,
@@ -1219,10 +997,8 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                             top_k=generate_config.top_k,
                             repetition_penalty=generate_config.repetition_penalty,
                             exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                            suppress_tokens=effective_suppress_tokens,
+                            suppress_tokens=generate_config.suppress_tokens,
                             device=gen_device,
-                            pixel_values=chunk_pixel_values,
-                            tokens_per_image=tokens_per_image,
                             auto_prefix_cache=generate_config.auto_prefix_cache,
                             return_logits=False
                         )
@@ -1246,10 +1022,8 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         top_k=generate_config.top_k,
                         repetition_penalty=generate_config.repetition_penalty,
                         exclude_penalty_tokens=generate_config.exclude_penalty_tokens,
-                        suppress_tokens=effective_suppress_tokens,
+                        suppress_tokens=generate_config.suppress_tokens,
                         device=gen_device,
-                        pixel_values=active_pixel_values,
-                        tokens_per_image=tokens_per_image,
                         auto_prefix_cache=generate_config.auto_prefix_cache,
                         return_logits=False
                     )
@@ -1277,9 +1051,6 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                             valid_new_tokens = new_tokens[valid_mask].tolist()
                         else:
                             valid_new_tokens = []
-
-                        if is_vlm and image_tok_id is not None:
-                            valid_new_tokens = [t for t in valid_new_tokens if t != image_tok_id]
 
                         rem_budget = max(max_completion_budget - len(trajectories[global_idx]), 0)
                         if len(valid_new_tokens) >= rem_budget:
@@ -1429,15 +1200,8 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
                         feedback_text = f"\nError formatting feedback: {str(e)}\n"
                         feedback_tokens = tokenizer.encode(feedback_text)
 
-                    if is_vlm and image_tok_id is not None:
-                        if feedback_tokens:
-                            feedback_tokens = [t for t in feedback_tokens if t != image_tok_id]
-                        safe_new_tokens = [t for t in valid_new_tokens if t != image_tok_id]
-                    else:
-                        safe_new_tokens = valid_new_tokens
-
                     remaining_capacity = max_completion_budget - len(trajectories[idx])
-                    next_prompt_len = unpadded_prompt.size(0) + len(safe_new_tokens) + len(feedback_tokens)
+                    next_prompt_len = unpadded_prompt.size(0) + len(valid_new_tokens) + len(feedback_tokens)
                     model_cfg = getattr(gen_model, "config", None)
                     max_pos_emb = getattr(model_cfg, "max_position_embeddings", None)
                     exceeds_max_pos = (max_pos_emb is not None and next_prompt_len >= max_pos_emb)
@@ -1457,7 +1221,7 @@ class MultiTurnRLGenerationService(GenerationServiceBase):
 
                     next_prompt = torch.cat([
                         unpadded_prompt,
-                        torch.tensor(safe_new_tokens + feedback_tokens, dtype=torch.long, device=gen_device)
+                        torch.tensor(valid_new_tokens + feedback_tokens, dtype=torch.long, device=gen_device)
                     ])
                     next_prompts_list[idx] = next_prompt
 

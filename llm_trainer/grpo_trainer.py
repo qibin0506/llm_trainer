@@ -523,8 +523,7 @@ class GRPOTrainer(BaseTrainer):
         with torch.no_grad():
             if self.generation_service is not None:
                 service_output = self.generation_service(
-                    self.train_model, padded_prompt_ids, self.grpo_config.generate_config,
-                    'grpo', None, None
+                    self.train_model, padded_prompt_ids, self.grpo_config.generate_config, 'grpo'
                 )
 
                 completion_ids_list = service_output['completions']

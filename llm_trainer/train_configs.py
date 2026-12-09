@@ -2,7 +2,7 @@ from typing import Optional, Union, List, Tuple, Protocol, Dict, Any
 from dataclasses import dataclass, field
 
 import torch
-from llm_model import ModelConfig, VLMConfig
+from llm_model import ModelConfig
 
 from .tools import FileDataset
 
@@ -346,18 +346,12 @@ class SFTConfig:
         gradient_accumulation_steps (`int`): 梯度累积步数。
         kd_config (`Optional[KDConfig]`): 知识蒸馏相关配置。
         chunked_cross_entropy_size (Optional[int]): 分块交叉熵大小，默认为None不分块计算
-        image_tags_file_dataset (`Optional[FileDataset]`): 多模态 SFT 场景下提供对应数据集的图像 Tag 映射。
-        pixel_values_provider (`Optional[PixelValuesProvider]`): VLM 训练时，根据 image_tag 提供图像像素矩阵的回调。
-        freeze_llm_model (`bool`): VLM 微调中是否冻结底座大模型，仅微调 Projector 投影层。
     """
     dataset_block_size: Optional[int] = None
     mask_prompt: bool = True
     gradient_accumulation_steps: int = 1
     kd_config: Optional[KDConfig] = None
     chunked_cross_entropy_size: Optional[int] = None
-    image_tags_file_dataset: Optional[FileDataset] = None
-    pixel_values_provider: Optional["PixelValuesProvider"] = None
-    freeze_llm_model: bool = False
 
 
 @dataclass(kw_only=True)
@@ -532,7 +526,7 @@ class TrainConfig:
     Args:
         n_epochs (`int`): 全局数据集需要训练的 Epoch 轮数。
         batch_size (`int`): Global Batch Size (每个 GPU 每次 Data Loader 取出的数据条数)。
-        model_config (`Union[ModelConfig, VLMConfig]`): LLM/VLM 底层模型的元配置定义。
+        model_config (`ModelConfig`): LLM 底层模型的元配置定义。
         init_weights_path (`Optional[str]`): 初始化主干模型的权重路径。
         file_dataset (`FileDataset`): 用于加载训练数据的 DataSet 类实例。
         data_loader_config (`DataLoaderConfig`): PyTorch Dataloader 配置项（如 shuffle/worker）。
@@ -551,7 +545,7 @@ class TrainConfig:
     """
     n_epochs: int
     batch_size: int
-    model_config: Union[ModelConfig, VLMConfig]
+    model_config: ModelConfig
     init_weights_path: Optional[str] = None
 
     file_dataset: FileDataset
@@ -627,8 +621,6 @@ class GenerationService(Protocol):
             prompt_ids: torch.Tensor,
             generate_config: GenerateConfig,
             task_type: str,
-            pixel_values: Optional[torch.Tensor],
-            tokens_per_image: Optional[int]
     ) -> Dict[str, Any]:
         """
         外部自定义生成服务接口。
@@ -638,8 +630,6 @@ class GenerationService(Protocol):
             prompt_ids (torch.Tensor): 待生成的一组 Prompt 文本。Shape: [batch_size]。
             generate_config (GenerateConfig): 生成解码控制配置（如 temp, top_p, top_k 等）。
             task_type (str): 调用任务上下文类型，如 'eval', 'ppo', 'grpo'。
-            pixel_values (Optional[torch.Tensor]): VLM 多模态特征张量。Shape: [batch_size, channels, height, width] 或 [batch_size * num_images, channels, height, width]。
-            tokens_per_image (Optional[int]): 每个图片标签对应的虚拟 Token 数值标量。
 
         Returns:
              Dict[str, Any]:
@@ -661,14 +651,3 @@ class TeacherLogitsProvider(Protocol):
         torch.Tensor: Teacher 模型计算出的 Logits 张量，形状为 [batch_size, seq_len, vocab_size]。
     """
     def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor: ...
-
-
-class PixelValuesProvider(Protocol):
-    """
-    多模态 VLM 场景下根据图像标签获取预处理后像素张量的回调函数接口。
-    Args:
-        image_tags (List[str]): 包含图像路径或标识符的 Tag 字符串列表。
-    Returns:
-        torch.Tensor: 预处理后的图像特征/像素张量 (Pixel Values)。
-    """
-    def __call__(self, image_tags: List[str]) -> torch.Tensor: ...

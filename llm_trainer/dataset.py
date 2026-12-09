@@ -9,9 +9,6 @@ from .tools import TrainerTools
 from .utils import _resolve_pad_token_id
 
 
-"""
-support jsonl and pkl
-"""
 def _get_file_type(file_path: str):
     if file_path.endswith('.npy'):
         return 'npy'

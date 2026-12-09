@@ -1,6 +1,6 @@
-# 🚀 LLM/VLM 全流程分布式训练与强化学习框架
+# 🚀 LLM 全流程分布式训练与强化学习框架
 
-一个基于 PyTorch 与 DeepSpeed 构建的高性能、通用大语言模型（LLM）与视觉语言模型（VLM）训练框架。支持从**预训练（Pretrain）**、**监督微调（SFT）**、**直接偏好优化（DPO/ORPO/SimPO）** 到 **强化学习（PPO & GRPO全系列算子与多轮Agent交互）** 的完整生命周期。
+一个基于 PyTorch 与 DeepSpeed 构建的高性能、通用大语言模型（LLM）训练框架。支持从**预训练（Pretrain）**、**监督微调（SFT）**、**直接偏好优化（DPO/ORPO/SimPO）** 到 **强化学习（PPO & GRPO全系列算子与多轮Agent交互）** 的完整生命周期。
 
 ---
 
@@ -18,7 +18,7 @@
     * [DeepSpeed ZeRO-2 / ZeRO-3 & Offload 配置](#deepspeed-zero-2--zero-3--offload-配置)
 7. [核心训练模块指南](#-核心训练模块指南)
     * [1. 预训练 (Pretrain Trainer & 分块交叉熵)](#1-预训练-pretrain-trainer)
-    * [2. 监督微调 (SFT Trainer - ATF 与分块损失)](#2-监督微调-sft-trainer---llm--vlm)
+    * [2. 监督微调 (SFT Trainer - ATF 与分块损失)](#2-监督微调-sft-trainer---llm)
     * [3. 偏好对齐 (DPO / ORPO / SimPO Trainer)](#3-偏好对齐-dpo--orpo--simpo-trainer)
     * [4. 近端策略优化 (PPO Trainer & 价值裁剪 & 奖励折叠)](#4-近端策略优化-ppo-trainer)
     * [5. 组相对策略优化 (GRPO Trainer & 前沿变体与信用分配)](#5-组相对策略优化-grpo-trainer--前沿变体)
@@ -56,7 +56,6 @@
   - PPO ValueModel 自动冻结底座 `lm_head`（非 tied 模式下），节省数十 GB 冗余优化器状态显存。
   - 支持 Critic 独立更新裁剪阈值（`value_clip_eps`）与独立优化器调度（`CompositeLRScheduler`）。
   - 支持全流程 EOS 缺失惩罚（`missing_eos_penalty`），防止模型刷长度作弊。
-* **多模态 (VLM) 训练**：支持多模态投影层冻结/微调、图像虚拟 Token 扩展与动态 Pixel Features 注入，支持评估图像 Tags 映射。
 * **异构硬件支持**：原生适配 **NVIDIA CUDA (NCCL)**、**华为昇腾 NPU (HCCL)**、**寒武纪 MLU (CNCL)**、**Apple Silicon (MPS)** 及 **CPU/Gloo**。
 * **DeepSpeed 深度集成**：灵活配置 ZeRO-1/2/3、ZeRO-Offload (CPU/NVMe)、ZeRO++ 梯度/权重量化及激活检查点（Activation Checkpointing）。
 * **高效数据载入**：支持 `.npy` (内存映射 mmap)、`.jsonl` 和 `.pkl` 格式，大体量数据集零内存暴涨加载。
@@ -70,7 +69,7 @@
 ├── __init__.py             # 统一导出入口
 ├── base_trainer.py         # 训练器基类 (生命周期管理、梯度累积、Checkpoint、优化器与参数分组管理)
 ├── trainer.py              # 预训练 Trainer (支持 ChunkedLMLoss 分块交叉熵与 KD 蒸馏)
-├── sft_trainer.py          # 监督微调 SFT Trainer (支持 Active Token Filtering 与 VLM)
+├── sft_trainer.py          # 监督微调 SFT Trainer (支持 Active Token Filtering)
 ├── dpo_trainer.py          # 偏好对齐 DPO Trainer (支持 DPO, ORPO, SimPO)
 ├── ppo_trainer.py          # 强化学习 PPO Trainer (支持 Value Model, GAE, 生成与评估分块, 独立价值裁剪, 奖励折叠)
 ├── grpo_trainer.py         # 强化学习 GRPO Trainer (支持组内归一化、全局Token归一化、生成与评估分块、8种变体Loss与多轮因果优势)
@@ -122,7 +121,7 @@ export CHECKPOINT_DIR="./output_ckpts"
 ### 1. Tokenizer 与 Chat Template
 `Tokenizer` 基于 `NanoTokenizer` 封装，约定了专用的 Special Tokens 与对话模版格式：
 
-- **Special Tokens**：`</s>` (end), `<pad>`, `<unk>`, `<user>`, `<assistant>`, `<system>`, `<think>`, `</think>`, `<answer>`, `</answer>`, `<image>`
+- **Special Tokens**：`</s>` (end), `<pad>`, `<unk>`, `<user>`, `<assistant>`, `<system>`, `<think>`, `</think>`, `<answer>`, `</answer>`
 - **应用 Chat Template**：
   ```python
   from tokenizer import Tokenizer
@@ -279,7 +278,7 @@ trainer.train()
 
 ---
 
-### 2. 监督微调 (SFT Trainer - LLM & VLM)
+### 2. 监督微调 (SFT Trainer)
 
 SFT 原生支持 Prompt Masking（只对 Assistant 回答计算 Loss）。当配置 `chunked_cross_entropy_size` 时，底层通过 `ChunkedLMLoss` 自动激活 **Active Token Filtering (ATF)**：
 - 自动将所有的有效 Token 进行紧凑排列并分块；
@@ -309,34 +308,6 @@ train_config = TrainConfig(
 trainer = SFTTrainer(
     train_config=train_config,
     eval_prompts=["<user>你好！</s><assistant>"]
-)
-trainer.train()
-```
-
-#### B. VLM 多模态微调
-```python
-from sft_trainer import SFTTrainer
-from llm_model import VLMConfig
-
-vlm_config = VLMConfig(...) # 包含 vision_config 与 tokens_per_image
-
-def pixel_provider(image_tags):
-    # 根据 image_tags 动态加载并返回 [B, C, H, W] Image Pixel Tensor
-    return load_pixel_tensor_by_tags(image_tags)
-
-train_config.sft_config = SFTConfig(
-    mask_prompt=True,
-    gradient_accumulation_steps=2,
-    chunked_cross_entropy_size=512,
-    image_tags_file_dataset=["path/to/image_tags.csv"],
-    pixel_values_provider=pixel_provider,
-    freeze_llm_model=True # 冻结 LLM 底座，仅微调 Projector
-)
-
-trainer = SFTTrainer(
-    train_config=train_config,
-    eval_prompts=["<image><user>描述这张图片的内容</s><assistant>"],
-    eval_image_tags=["tag_image_001"] # 多模态评估支持
 )
 trainer.train()
 ```
@@ -639,7 +610,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 | :--- | :--- | :--- | :--- |
 | `n_epochs` | `int` | **必填** | 全局数据集需要训练的总 Epoch 轮数。 |
 | `batch_size` | `int` | **必填** | Micro-batch Size（每张 GPU 每次 Data Loader 取出的样本条数）。 |
-| `model_config` | `Union[ModelConfig, VLMConfig]` | **必填** | 底层模型的架构配置定义（LLM 或 VLM 元配置）。 |
+| `model_config` | `ModelConfig` | **必填** | 底层模型的架构配置定义。 |
 | `init_weights_path` | `Optional[str]` | `None` | 主干模型的初始化权重路径（本地目录或单文件）。 |
 | `file_dataset` | `FileDataset` | **必填** | 训练数据集文件列表或 Dataset 接口实例。 |
 | `dataset_block_size` | `int` | **必填** | 序列截断/打包的最大 Token 长度。 |
@@ -730,9 +701,6 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 | `gradient_accumulation_steps` | `int` | `1` | 梯度累积步数。 |
 | `kd_config` | `Optional[KDConfig]` | `None` | 知识蒸馏配置。 |
 | `chunked_cross_entropy_size` | `Optional[int]` | `None` | 分块交叉熵大小。开启后自动启用 **Active Token Filtering (ATF)** 动态剔除 Prompt/Padding Token，并在 ZeRO-3 环境下安全分块计算损失。 |
-| `image_tags_file_dataset` | `Optional[FileDataset]` | `None` | 多模态场景下提供图片 Tag 标识的文件映射 Dataset。 |
-| `pixel_values_provider` | `Optional[PixelValuesProvider]` | `None` | 根据 Image Tag 动态提供图片像素 Tensor 的回调函数。 |
-| `freeze_llm_model` | `bool` | `False` | VLM 微调时是否冻结 LLM 底座，仅训练 Projector 投影层。 |
 
 ### 3.3 偏好对齐配置 (`DPOConfig`)
 
@@ -921,9 +889,7 @@ class GenerationService(Protocol):
         model: torch.nn.Module,
         prompt_ids: torch.Tensor,
         generate_config: GenerateConfig,
-        task_type: str,
-        pixel_values: Optional[torch.Tensor],
-        tokens_per_image: Optional[int]
+        task_type: str
     ) -> Dict[str, Any]:
         """
         返回包含以下键的字典：
@@ -958,11 +924,8 @@ class FeedbackFormatter(Protocol):
         ...
 ```
 
-### 5.4 知识蒸馏与多模态接口 (`TeacherLogitsProvider` & `PixelValuesProvider`)
+### 5.4 知识蒸馏
 ```python
 class TeacherLogitsProvider(Protocol):
     def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor: ...
-
-class PixelValuesProvider(Protocol):
-    def __call__(self, image_tags: List[str]) -> torch.Tensor: ...
 ```

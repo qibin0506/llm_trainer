@@ -77,33 +77,25 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
             weight: torch.Tensor,
             bias: Optional[torch.Tensor],
             labels: torch.Tensor,
-            teacher_logits: Optional[torch.Tensor],
             chunk_size: int,
             ignore_index: int,
-            kd_coef: float,
             loss_denom: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         if chunk_size <= 0:
             raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
-        if not (0.0 <= kd_coef <= 1.0):
-            raise ValueError(f"kd_coef must be in [0.0, 1.0], got {kd_coef}")
         ctx.set_materialize_grads(False)
         ctx.chunk_size = chunk_size
         ctx.ignore_index = ignore_index
-        ctx.kd_coef = kd_coef
         compute_dtype = _get_compute_dtype(hidden)
         ctx.compute_dtype = compute_dtype
-        has_teacher = (teacher_logits is not None) and (kd_coef > 0.0)
 
         orig_h_shape = hidden.shape
         if hidden.dim() == 3:
             hidden_flat = hidden.reshape(-1, hidden.shape[-1])
             labels_flat = labels.reshape(-1)
-            t_logits_flat = teacher_logits.reshape(-1, teacher_logits.shape[-1]) if teacher_logits is not None else None
         else:
             hidden_flat = hidden
             labels_flat = labels
-            t_logits_flat = teacher_logits
 
         vocab_size = weight.ds_shape[0] if hasattr(weight, "ds_shape") else weight.shape[0]
         n_tokens = hidden_flat.size(0)
@@ -114,7 +106,6 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
             local_n_valid = valid_mask.sum()
             denom = _get_global_valid_token_denom(local_n_valid)
 
-        total_loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
         ce_loss_sum = torch.zeros((), dtype=torch.float32, device=hidden.device)
 
         if n_tokens > 0:
@@ -136,46 +127,18 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
                 chunk_ce = F.nll_loss(log_p_c, safe_lbl_c, ignore_index=ignore_index, reduction="sum")
                 ce_loss_sum = ce_loss_sum + chunk_ce
 
-                if has_teacher:
-                    t_logits_c = t_logits_flat[start:end].to(device=hidden.device, dtype=torch.float32)
-                    t_probs_c = F.softmax(t_logits_c, dim=-1)
-                    safe_log_p = torch.clamp(log_p_c, min=-100.0)
-                    valid_c_2d = valid_c.unsqueeze(-1)
-                    prod = torch.where(
-                        (t_probs_c > 0) & valid_c_2d,
-                        t_probs_c * safe_log_p,
-                        torch.zeros_like(safe_log_p),
-                    )
-                    chunk_kd = -prod.sum()
-                    chunk_total = (1.0 - kd_coef) * chunk_ce + kd_coef * chunk_kd
-                else:
-                    chunk_total = chunk_ce
-
-                total_loss_sum = total_loss_sum + chunk_total
-
-        t_logits_cpu = None
-        if has_teacher and n_tokens > 0:
-            # 直接使用常规 CPU 内存卸载，避免每步动态调用 pin_memory=True 触发高昂的 cudaHostAlloc 同步阻塞
-            t_logits_cpu = t_logits_flat.detach().to(device="cpu", non_blocking=False)
-
-        total_loss = total_loss_sum / denom
-        ce_loss = (ce_loss_sum / denom).detach()
-
-        del t_logits_flat
+        ce_loss = ce_loss_sum / denom
 
         ctx.save_for_backward(hidden_flat, weight, bias, labels_flat, denom)
-        ctx.teacher_logits_cpu = t_logits_cpu
         ctx.n_tokens = n_tokens
         ctx.vocab_size = vocab_size
         ctx.orig_h_shape = orig_h_shape
         ctx.hidden_dtype = hidden.dtype
-        ctx.mark_non_differentiable(ce_loss)
-        return total_loss, ce_loss
+        return ce_loss
 
     @staticmethod
-    def backward(ctx, grad_total_loss: Optional[torch.Tensor], grad_ce_loss: Optional[torch.Tensor] = None):
+    def backward(ctx, grad_loss: Optional[torch.Tensor]):
         hidden_flat, weight, bias, labels_flat, denom = ctx.saved_tensors
-        t_logits_cpu = getattr(ctx, "teacher_logits_cpu", None)
         n_tokens = ctx.n_tokens
         vocab_size = ctx.vocab_size
         ignore_index = ctx.ignore_index
@@ -188,16 +151,14 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
         needs_b_grad = bias is not None and ctx.needs_input_grad[2]
 
         chunk_size = ctx.chunk_size
-        kd_coef = ctx.kd_coef
-        has_teacher = (t_logits_cpu is not None) and (kd_coef > 0.0)
 
         grad_hidden = torch.zeros(orig_h_shape, dtype=torch.float32, device=hidden_flat.device) if needs_h_grad else None
         grad_hidden_flat = grad_hidden.view(-1, orig_h_shape[-1]) if grad_hidden is not None else None
         grad_weight = torch.zeros(weight.shape, dtype=torch.float32, device=weight.device) if needs_w_grad else None
         grad_bias = torch.zeros(bias.shape, dtype=torch.float32, device=bias.device) if needs_b_grad else None
 
-        if grad_total_loss is not None and n_tokens > 0:
-            g_out = grad_total_loss.float()
+        if grad_loss is not None and n_tokens > 0:
+            g_out = grad_loss.float()
             base_scale = g_out / denom
 
             w_compute = weight.to(compute_dtype)
@@ -216,31 +177,12 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
                 if b_float is not None:
                     logits_c = logits_c + b_float
 
-                if has_teacher:
-                    log_p_c = F.log_softmax(logits_c, dim=-1)
-                    d_logits = torch.exp(log_p_c)
-                    t_logits_c = t_logits_cpu[start:end].to(hidden_flat.device, non_blocking=False).float()
-                    t_probs_c = F.softmax(t_logits_c, dim=-1)
-                    del t_logits_c
-
-                    active_mask = (t_probs_c > 0) & (log_p_c >= -100.0)
-                    masked_t_probs = torch.where(active_mask, t_probs_c, torch.zeros_like(t_probs_c))
-                    t_sum = masked_t_probs.sum(dim=-1, keepdim=True)
-                    d_logits.mul_((1.0 - kd_coef) + kd_coef * t_sum)
-                    if kd_coef < 1.0:
-                        d_logits.scatter_add_(
-                            dim=1,
-                            index=safe_lbl_c.unsqueeze(1),
-                            src=torch.full((safe_lbl_c.shape[0], 1), -(1.0 - kd_coef), dtype=d_logits.dtype, device=d_logits.device),
-                        )
-                    d_logits.sub_(masked_t_probs.mul_(kd_coef))
-                else:
-                    d_logits = F.softmax(logits_c, dim=-1)
-                    d_logits.scatter_add_(
-                        dim=1,
-                        index=safe_lbl_c.unsqueeze(1),
-                        src=torch.full((safe_lbl_c.shape[0], 1), -1.0, dtype=d_logits.dtype, device=d_logits.device),
-                    )
+                d_logits = F.softmax(logits_c, dim=-1)
+                d_logits.scatter_add_(
+                    dim=1,
+                    index=safe_lbl_c.unsqueeze(1),
+                    src=torch.full((safe_lbl_c.shape[0], 1), -1.0, dtype=d_logits.dtype, device=d_logits.device),
+                )
 
                 d_logits = torch.where(valid_col, d_logits, torch.zeros_like(d_logits))
                 d_logits.mul_(scale_c)
@@ -260,7 +202,7 @@ class ChunkedCrossEntropyFunction(torch.autograd.Function):
             grad_hidden.to(hidden_dtype) if grad_hidden is not None else None,
             grad_weight.to(weight.dtype) if grad_weight is not None else None,
             grad_bias.to(bias.dtype) if grad_bias is not None else None,
-            None, None, None, None, None, None
+            None, None, None, None
         )
 
 
@@ -556,52 +498,38 @@ class ChunkedLMLoss(nn.Module):
             lm_head_weight: torch.Tensor,
             labels: torch.Tensor,
             lm_head_bias: Optional[torch.Tensor] = None,
-            teacher_logits: Optional[torch.Tensor] = None,
-            kd_coef: float = 0.0,
             loss_denom: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        has_teacher = (teacher_logits is not None and kd_coef > 0.0)
+    ) -> torch.Tensor:
         if hidden_states.dim() == 3:
             if labels.dim() == 2 and labels.size(1) == hidden_states.size(1):
                 hidden = hidden_states[:, :-1, :]
                 shift_labels = labels[:, 1:]
-                shift_teacher_logits = teacher_logits[:, :-1, :] if has_teacher else None
             else:
                 hidden = hidden_states
                 shift_labels = labels
-                shift_teacher_logits = teacher_logits if has_teacher else None
         else:
             hidden = hidden_states
             shift_labels = labels
-            shift_teacher_logits = teacher_logits if has_teacher else None
 
-        # 无论是否开启知识蒸馏 (has_teacher)，统一先通过布尔掩码过滤有效 Token，
-        # 避免对非连续切片 [B, S-1, V] 调用 .reshape() 触发全量显存深拷贝
+        # 通过布尔掩码过滤有效 Token，避免对非连续切片调用 .reshape() 触发全量显存深拷贝
         vocab_size = lm_head_weight.ds_shape[0] if hasattr(lm_head_weight, "ds_shape") else lm_head_weight.size(0)
         mask = (shift_labels != self.ignore_index) & (shift_labels >= 0) & (shift_labels < vocab_size)
         hidden_filtered = hidden[mask]
         labels_filtered = shift_labels[mask]
-        teacher_filtered = (
-            shift_teacher_logits[mask.to(shift_teacher_logits.device)]
-            if shift_teacher_logits is not None
-            else None
-        )
 
-        total_loss, ce_loss = ChunkedCrossEntropyFunction.apply(
+        loss = ChunkedCrossEntropyFunction.apply(
             hidden_filtered,
             lm_head_weight,
             lm_head_bias,
             labels_filtered,
-            teacher_filtered,
             self.chunk_size,
             self.ignore_index,
-            kd_coef if has_teacher else 0.0,
             loss_denom,
         )
 
-        # 始终保持 total_loss 与主干 hidden 的 Autograd 梯度图连通，防止全 -100 微批次下梯度断连
-        total_loss = total_loss + hidden.reshape(-1)[:0].sum().to(total_loss.dtype)
-        return total_loss, ce_loss
+        # 始终保持 loss 与主干 hidden 的 Autograd 梯度图连通，防止全 -100 微批次下梯度断连
+        loss = loss + hidden.reshape(-1)[:0].sum().to(loss.dtype)
+        return loss
 
 
 class LMLoss(nn.Module):
@@ -643,204 +571,6 @@ class LMLoss(nn.Module):
             reduction="sum",
         )
         return ce_loss_sum / denom + logits.reshape(-1)[:0].sum().to(ce_loss_sum.dtype)
-
-
-class ChunkedKDLossFunction(torch.autograd.Function):
-    """
-    分块计算知识蒸馏损失 (Knowledge Distillation Loss)，避免在 [B, S, V] 全量张量上同时物化
-    teacher_probs、logprobs、safe_logprobs、prod_probs 多份 FP32 巨型张量（如 152K 词表下瞬间占用 30+ GB 显存），
-    同时省去对非连续切片 [..., :-1, :] 调用 .contiguous() 带来的全量显存深拷贝。
-    """
-    @staticmethod
-    def forward(
-            ctx,
-            logits: torch.Tensor,
-            teacher_logits: torch.Tensor,
-            labels: torch.Tensor,
-            ignore_index: int = -100,
-            chunk_size: int = 512,
-            loss_denom: Optional[torch.Tensor] = None,
-            shift_labels: bool = True,
-    ) -> torch.Tensor:
-        if chunk_size <= 0:
-            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
-        ctx.set_materialize_grads(False)
-        ctx.ignore_index = ignore_index
-        ctx.chunk_size = chunk_size
-        ctx.shift_labels = shift_labels
-
-        if shift_labels:
-            if logits.dim() == 3:
-                shift_logits = logits[:, :-1, :]
-                shift_teacher = teacher_logits[:, :-1, :]
-                shift_labels_t = labels[:, 1:]
-            elif logits.dim() == 2:
-                # 2D 未切片单序列 [S, V] 与 [S]：执行时序错位切片 [:-1, :] 与 [1:]
-                shift_logits = logits[:-1, :].unsqueeze(0)
-                shift_teacher = teacher_logits[:-1, :].unsqueeze(0)
-                shift_labels_t = labels[1:].unsqueeze(0)
-            else:
-                raise ValueError(f"ChunkedKDLossFunction only supports 2D or 3D logits, got {logits.dim()}D")
-        else:
-            if logits.dim() == 3:
-                shift_logits = logits
-                shift_teacher = teacher_logits
-                shift_labels_t = labels
-            elif logits.dim() == 2:
-                shift_logits = logits.unsqueeze(0)
-                shift_teacher = teacher_logits.unsqueeze(0)
-                shift_labels_t = labels.unsqueeze(0)
-            else:
-                raise ValueError(f"ChunkedKDLossFunction only supports 2D or 3D logits, got {logits.dim()}D")
-
-        vocab_size = shift_logits.size(-1)
-        valid_mask = (shift_labels_t != ignore_index) & (shift_labels_t >= 0) & (shift_labels_t < vocab_size)
-        if loss_denom is not None:
-            denom = loss_denom.to(device=logits.device, dtype=torch.float32).clamp(min=1e-8)
-        else:
-            denom = _get_global_valid_token_denom(valid_mask.sum())
-
-        loss_sum = torch.zeros((), dtype=torch.float32, device=logits.device)
-        batch_size, seq_len, _ = shift_logits.shape
-
-        if batch_size > 0 and seq_len > 0:
-            for b in range(batch_size):
-                for start in range(0, seq_len, chunk_size):
-                    end = min(start + chunk_size, seq_len)
-                    valid_c = valid_mask[b, start:end].unsqueeze(-1)
-                    l_c = shift_logits[b, start:end, :].float()
-                    t_c = shift_teacher[b, start:end, :].to(device=logits.device, dtype=torch.float32)
-
-                    t_probs_c = F.softmax(t_c, dim=-1)
-                    log_p_c = F.log_softmax(l_c, dim=-1)
-                    safe_log_p = torch.clamp(log_p_c, min=-100.0)
-                    prod = torch.where(
-                        (t_probs_c > 0) & valid_c,
-                        t_probs_c * safe_log_p,
-                        torch.zeros_like(safe_log_p),
-                    )
-                    loss_sum = loss_sum - prod.sum()
-
-        ctx.save_for_backward(logits, teacher_logits, labels, denom)
-        return loss_sum / denom
-
-    @staticmethod
-    def backward(ctx, grad_output: Optional[torch.Tensor]):
-        logits, teacher_logits, labels, denom = ctx.saved_tensors
-        ignore_index = ctx.ignore_index
-        chunk_size = ctx.chunk_size
-        shift_labels = ctx.shift_labels
-
-        needs_l_grad = ctx.needs_input_grad[0]
-        needs_t_grad = ctx.needs_input_grad[1]
-        grad_logits = torch.zeros_like(logits) if needs_l_grad else None
-        grad_teacher = torch.zeros_like(teacher_logits) if needs_t_grad else None
-
-        if grad_output is not None and (needs_l_grad or needs_t_grad):
-            if shift_labels:
-                if logits.dim() == 3:
-                    shift_logits = logits[:, :-1, :]
-                    shift_teacher = teacher_logits[:, :-1, :]
-                    shift_labels_t = labels[:, 1:]
-                    grad_shift_l = grad_logits[:, :-1, :] if grad_logits is not None else None
-                    grad_shift_t = grad_teacher[:, :-1, :] if grad_teacher is not None else None
-                else:
-                    shift_logits = logits[:-1, :].unsqueeze(0)
-                    shift_teacher = teacher_logits[:-1, :].unsqueeze(0)
-                    shift_labels_t = labels[1:].unsqueeze(0)
-                    grad_shift_l = grad_logits[:-1, :].unsqueeze(0) if grad_logits is not None else None
-                    grad_shift_t = grad_teacher[:-1, :].unsqueeze(0) if grad_teacher is not None else None
-            else:
-                if logits.dim() == 3:
-                    shift_logits = logits
-                    shift_teacher = teacher_logits
-                    shift_labels_t = labels
-                    grad_shift_l = grad_logits if grad_logits is not None else None
-                    grad_shift_t = grad_teacher if grad_teacher is not None else None
-                else:
-                    shift_logits = logits.unsqueeze(0)
-                    shift_teacher = teacher_logits.unsqueeze(0)
-                    shift_labels_t = labels.unsqueeze(0)
-                    grad_shift_l = grad_logits.unsqueeze(0) if grad_logits is not None else None
-                    grad_shift_t = grad_teacher.unsqueeze(0) if grad_teacher is not None else None
-
-            vocab_size = shift_logits.size(-1)
-            batch_size, seq_len, _ = shift_logits.shape
-            base_scale = grad_output.float() / denom
-
-            if batch_size > 0 and seq_len > 0:
-                for b in range(batch_size):
-                    for start in range(0, seq_len, chunk_size):
-                        end = min(start + chunk_size, seq_len)
-                        lbl_c = shift_labels_t[b, start:end]
-                        valid_c = (lbl_c != ignore_index) & (lbl_c >= 0) & (lbl_c < vocab_size)
-                        valid_col = valid_c.unsqueeze(-1)
-                        scale_c = torch.where(valid_c, base_scale, torch.zeros_like(base_scale)).unsqueeze(-1)
-
-                        l_c = shift_logits[b, start:end, :].float()
-                        t_c = shift_teacher[b, start:end, :].to(device=logits.device, dtype=torch.float32)
-
-                        t_probs_c = F.softmax(t_c, dim=-1)
-                        log_p_c = F.log_softmax(l_c, dim=-1)
-                        p_s_c = torch.exp(log_p_c)
-
-                        active_mask = (t_probs_c > 0) & (log_p_c >= -100.0)
-                        t_probs_eff = torch.where(active_mask, t_probs_c, torch.zeros_like(t_probs_c))
-
-                        if grad_shift_l is not None:
-                            t_sum = t_probs_eff.sum(dim=-1, keepdim=True)
-                            d_l_c = torch.where(
-                                valid_col,
-                                (p_s_c * t_sum - t_probs_eff) * scale_c,
-                                torch.zeros_like(p_s_c),
-                            )
-                            grad_shift_l[b, start:end, :].copy_(d_l_c.to(logits.dtype))
-
-                        if grad_shift_t is not None:
-                            safe_log_p = torch.where(t_probs_c > 0, torch.clamp(log_p_c, min=-100.0), torch.zeros_like(log_p_c))
-                            expected_log_p = (t_probs_c * safe_log_p).sum(dim=-1, keepdim=True)
-                            d_t_c = torch.where(
-                                valid_col,
-                                -t_probs_c * (safe_log_p - expected_log_p) * scale_c,
-                                torch.zeros_like(t_probs_c),
-                            )
-                            grad_shift_t[b, start:end, :].copy_(d_t_c.to(teacher_logits.dtype))
-
-        return grad_logits, grad_teacher, None, None, None, None, None
-
-
-class KDLoss(nn.Module):
-    """
-    Language Model Knowledge Distillation Loss
-    """
-    def __init__(self, ignore_index: int = -100, chunk_size: int = 512, shift_labels: bool = True):
-        super().__init__()
-        if chunk_size <= 0:
-            raise ValueError(f"chunk_size must be > 0, got {chunk_size}")
-        self.ignore_index = ignore_index
-        self.chunk_size = chunk_size
-        self.shift_labels = shift_labels
-
-    def forward(
-            self,
-            logits: torch.Tensor,
-            teacher_logits: torch.Tensor,
-            labels: torch.Tensor,
-            loss_denom: Optional[torch.Tensor] = None,
-            shift_labels: Optional[bool] = None,
-    ) -> torch.Tensor:
-        if shift_labels is None:
-            shift_labels = self.shift_labels
-        distil_loss = ChunkedKDLossFunction.apply(
-            logits,
-            teacher_logits,
-            labels,
-            self.ignore_index,
-            self.chunk_size,
-            loss_denom,
-            shift_labels,
-        )
-        return distil_loss + logits.reshape(-1)[:0].sum().to(torch.float32)
 
 
 def log1mexp(x: torch.Tensor) -> torch.Tensor:

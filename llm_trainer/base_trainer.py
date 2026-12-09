@@ -809,15 +809,8 @@ class BaseTrainer:
             result: dict,
             labels: torch.Tensor,
             model: Optional[torch.nn.Module] = None,
-            teacher_logits: Optional[torch.Tensor] = None,
-            kd_coef: Optional[float] = None,
             loss_denom: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]: ...
-
-    def _get_teacher_logits_and_kd_coef(
-            self, inputs: torch.Tensor, attention_mask: Optional[torch.Tensor]
-    ) -> Tuple[Optional[torch.Tensor], float]:
-        return None, 0.0
+    ) -> torch.Tensor: ...
 
     def _step_forward_and_loss(
             self,
@@ -828,21 +821,17 @@ class BaseTrainer:
             loss_denom: Optional[torch.Tensor] = None,
             has_padding: Optional[bool] = None,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        teacher_logits, kd_coef = self._get_teacher_logits_and_kd_coef(inputs, attention_mask)
         if getattr(self, "chunked_cross_entropy_size", None) is not None:
             result = model(
                 inputs,
                 attention_mask=attention_mask,
                 labels=labels,
                 fused_loss=True,
-                teacher_logits=teacher_logits,
-                kd_coef=kd_coef,
                 loss_denom=loss_denom,
                 return_logits=False,
                 has_padding=has_padding,
             )
             loss = result["loss"]
-            ce_loss = result.get("ce_loss", loss)
         else:
             result = model(
                 inputs,
@@ -850,18 +839,16 @@ class BaseTrainer:
                 return_logits=self.return_logits,
                 has_padding=has_padding,
             )
-            loss, ce_loss = self._calc_loss(
+            loss = self._calc_loss(
                 inputs,
                 attention_mask,
                 result,
                 labels,
                 model=model,
-                teacher_logits=teacher_logits,
-                kd_coef=kd_coef,
                 loss_denom=loss_denom,
             )
 
-        del teacher_logits
+        ce_loss = loss
 
         if result.get('aux_loss') is not None:
             aux_loss = result['aux_loss'].to(loss.dtype)

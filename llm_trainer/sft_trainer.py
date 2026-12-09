@@ -6,7 +6,7 @@ from torch.utils.data import Dataset
 from .base_trainer import BaseTrainer
 from .dataset import SFTDataset
 from .train_configs import TrainConfig, GenerationService
-from .loss import LMLoss, KDLoss
+from .loss import LMLoss
 from .utils import get_sft_collate_fn
 from .partition_utils import add_fused_loss_head
 
@@ -44,7 +44,7 @@ class SFTTrainer(BaseTrainer):
             return_logits=self.chunked_cross_entropy_size is None
         )
 
-        self.criterion, self.kd_loss = self._init_loss()
+        self.criterion = self._init_loss()
 
     def _check_add_fused_head(self, model):
         if self.chunked_cross_entropy_size is not None:
@@ -62,20 +62,8 @@ class SFTTrainer(BaseTrainer):
         block_size = self.sft_config.dataset_block_size
         return SFTDataset(file_path, block_size), file_path
 
-    def _init_loss(self) -> Tuple[torch.nn.Module, Optional[torch.nn.Module]]:
-        return LMLoss(), KDLoss() if self.sft_config.kd_config else None
-
-    def _get_teacher_logits_and_kd_coef(
-            self, inputs: torch.Tensor, attention_mask: Optional[torch.Tensor]
-    ) -> Tuple[Optional[torch.Tensor], float]:
-        kd_config = self.sft_config.kd_config
-        if kd_config is not None and kd_config.kd_coef > 0.0:
-            with torch.no_grad():
-                teacher_logits = kd_config.teacher_logits_provider(inputs, attention_mask)
-            if teacher_logits is None:
-                return None, 0.0
-            return teacher_logits, kd_config.kd_coef
-        return None, 0.0
+    def _init_loss(self) -> torch.nn.Module:
+        return LMLoss()
 
     def _calc_loss(
             self,
@@ -84,21 +72,9 @@ class SFTTrainer(BaseTrainer):
             result,
             labels,
             model: Optional[torch.nn.Module] = None,
-            teacher_logits: Optional[torch.Tensor] = None,
-            kd_coef: Optional[float] = None,
             loss_denom: Optional[torch.Tensor] = None,
-    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+    ) -> torch.Tensor:
         if isinstance(result, dict) and "loss" in result:
-            return result["loss"], result.get("ce_loss", result["loss"])
+            return result["loss"]
 
-        ce_loss = self.criterion(result['logits'], labels, loss_denom=loss_denom)
-
-        if teacher_logits is None and kd_coef is None and self.sft_config.kd_config is not None and self.sft_config.kd_config.kd_coef > 0.0:
-            teacher_logits, kd_coef = self._get_teacher_logits_and_kd_coef(inputs, attention_mask)
-
-        if teacher_logits is None or not kd_coef or kd_coef <= 0.0:
-            return ce_loss, ce_loss
-
-        kd_loss = self.kd_loss(result['logits'], teacher_logits, labels, loss_denom=loss_denom)
-        total_loss = (1.0 - kd_coef) * ce_loss + kd_coef * kd_loss
-        return total_loss, ce_loss
+        return self.criterion(result['logits'], labels, loss_denom=loss_denom)

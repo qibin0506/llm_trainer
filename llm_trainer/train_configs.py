@@ -274,25 +274,6 @@ class OptimConfig:
 
 
 @dataclass(kw_only=True)
-class KDConfig:
-    """
-    基于 Logits 级别的知识蒸馏 (Knowledge Distillation) 配置。
-
-    Args:
-        teacher_logits_provider:
-            外部提供的回调函数，用于获取 Teacher 模型针对当前 Batch 生成的软标签 (Logits)。
-        kd_coef (`float`, default=0.4):
-            知识蒸馏 Loss 的融合占比。总 Loss = kd_coef * distil_loss + (1 - kd_coef) * task_loss。
-    """
-    teacher_logits_provider: "TeacherLogitsProvider"
-    kd_coef: float = 0.4
-
-    def __post_init__(self):
-        if not (0.0 <= self.kd_coef <= 1.0):
-            raise ValueError(f"KDConfig.kd_coef must be in [0.0, 1.0], got {self.kd_coef}")
-
-
-@dataclass(kw_only=True)
 class GenerateConfig:
     """
     模型自回归生成 (Eval / Generation / Rollout) 阶段的解码配置。
@@ -326,12 +307,10 @@ class PretrainConfig:
     Args:
         dataset_block_size (`Optional[int]`): 序列截断长度。如果不传将取 Model 的 max_position_embeddings。
         gradient_accumulation_steps (`int`): 梯度累积步数，模拟更大的 Batch Size 以适应小显存。
-        kd_config (`Optional[KDConfig]`): 知识蒸馏相关配置，若为 None 则不启用。
         chunked_cross_entropy_size (Optional[int]): 分块交叉熵大小，默认为None不分块计算
     """
     dataset_block_size: Optional[int] = None
     gradient_accumulation_steps: int = 1
-    kd_config: Optional[KDConfig] = None
     chunked_cross_entropy_size: Optional[int] = None
 
 
@@ -344,13 +323,11 @@ class SFTConfig:
         dataset_block_size (`Optional[int]`): 序列截断长度。如果不传将取 Model 的 max_position_embeddings。
         mask_prompt (`bool`): 是否使用 ignore_index (-100) Mask 掉输入中的 Prompt 部分，使模型只对回答计算 Loss。
         gradient_accumulation_steps (`int`): 梯度累积步数。
-        kd_config (`Optional[KDConfig]`): 知识蒸馏相关配置。
         chunked_cross_entropy_size (Optional[int]): 分块交叉熵大小，默认为None不分块计算
     """
     dataset_block_size: Optional[int] = None
     mask_prompt: bool = True
     gradient_accumulation_steps: int = 1
-    kd_config: Optional[KDConfig] = None
     chunked_cross_entropy_size: Optional[int] = None
 
 
@@ -639,15 +616,3 @@ class GenerationService(Protocol):
                     - 'generation_masks' (Optional[List[List[bool]]]): 精确标记哪些 Token 是模型生成的 (True) 以及哪些是环境反馈的 (False)。
         """
         ...
-
-
-class TeacherLogitsProvider(Protocol):
-    """
-    知识蒸馏 (KD) 场景下获取 Teacher 模型输出 Logits 的回调函数接口。
-    Args:
-        input_ids (torch.Tensor): 输入 Token 序列张量，形状为 [batch_size, seq_len]。
-        attention_mask (torch.Tensor): 注意力掩码张量，形状为 [batch_size, seq_len]。
-    Returns:
-        torch.Tensor: Teacher 模型计算出的 Logits 张量，形状为 [batch_size, seq_len, vocab_size]。
-    """
-    def __call__(self, input_ids: torch.Tensor, attention_mask: torch.Tensor) -> torch.Tensor: ...

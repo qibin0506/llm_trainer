@@ -456,7 +456,7 @@ def add_fused_loss_head(model: nn.Module, chunk_size: int):
     """
     在模型被 DeepSpeed Engine 包装之前对 model.forward 进行 Monkey-Patch，
     并将 ChunkedLMLoss 挂载为正式子模块并声明 lm_head 外部参数，
-    实现主干前向与分块 Loss (ChunkedCrossEntropy / KD) 计算的闭环封装。
+    实现主干前向与分块 Loss (ChunkedCrossEntropy) 计算的闭环封装。
     """
     unwrapped = unwrap_model(model)
     unwrapped._fused_loss_chunk_size = chunk_size
@@ -480,8 +480,6 @@ def add_fused_loss_head(model: nn.Module, chunk_size: int):
         fused_loss: bool = False,
         fused_lm_head: bool = False,
         labels: Optional[torch.Tensor] = None,
-        teacher_logits: Optional[torch.Tensor] = None,
-        kd_coef: float = 0.0,
         loss_denom: Optional[torch.Tensor] = None,
         return_logits: bool = True,
         output_hidden_states: bool = False,
@@ -504,21 +502,18 @@ def add_fused_loss_head(model: nn.Module, chunk_size: int):
 
         self._fused_loss_module.chunk_size = curr_chunk_size
         # hidden_states 必须作为位置参数传入，确保 DeepSpeed ZeRO-3 的 forward_pre_hook 正确挂载 PostBackwardFunctionModule
-        total_loss, ce_loss = self._fused_loss_module(
+        loss = self._fused_loss_module(
             hidden_states,
             lm_head_weight=lm_head.weight,
             labels=labels,
             lm_head_bias=getattr(lm_head, "bias", None),
-            teacher_logits=teacher_logits,
-            kd_coef=kd_coef,
             loss_denom=loss_denom,
         )
 
         fused_outputs = dict(outputs)
         if not output_hidden_states:
             fused_outputs["hidden_states"] = None
-        fused_outputs["loss"] = total_loss
-        fused_outputs["ce_loss"] = ce_loss.detach() if isinstance(ce_loss, torch.Tensor) else ce_loss
+        fused_outputs["loss"] = loss
         return fused_outputs
 
     unwrapped.forward = types.MethodType(_fused_loss_forward, unwrapped)

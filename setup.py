@@ -2,7 +2,7 @@ from setuptools import setup, find_packages
 
 setup(
     name='project_llm_trainer',
-    version='1.2.0',
+    version='1.2.1',
     description='LLM trainer',
     scripts=[
         'scripts/vis_lr',

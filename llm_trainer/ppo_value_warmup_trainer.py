@@ -1,6 +1,5 @@
-from typing import Tuple, List, Optional, Dict, Any
+from typing import Tuple, Optional, Dict, Any
 from contextlib import nullcontext
-import math
 
 import torch
 import torch.distributed as dist
@@ -235,19 +234,14 @@ class PPOValueWarmupTrainer(PPOTrainer):
                         g['max_lr'] = value_config.max_lr if value_config.max_lr is not None else value_config.initial_lr
 
         if value_config.enable_lr_scheduler:
-            warmup_iters = value_config.warmup_iters
-            min_lr = value_config.min_lr
-            max_lr = value_config.max_lr
-            cosine_annealing_period = value_config.cosine_annealing_period
-            cosine_annealing_period_mul = value_config.cosine_annealing_period_mul
             return WarmupCosineAnnealingLRScheduler(
                 optimizer=optimizer,
-                warmup_iters=warmup_iters,
+                warmup_iters=value_config.warmup_iters,
                 initial_lr=real_initial_lr,
-                min_lr=min_lr,
-                max_lr=max_lr,
-                cosine_annealing_period=cosine_annealing_period,
-                cosine_annealing_period_mul=cosine_annealing_period_mul,
+                min_lr=value_config.min_lr,
+                max_lr=value_config.max_lr,
+                cosine_annealing_period=value_config.cosine_annealing_period,
+                cosine_annealing_period_mul=value_config.cosine_annealing_period_mul,
                 need_log=TrainerTools().parallel.is_main_process,
                 log_initial=False
             )
@@ -386,8 +380,7 @@ class PPOValueWarmupTrainer(PPOTrainer):
         input_ids = torch.cat((prompt_ids, completion_ids), dim=1)
         prompt_masks = rollout_data.get('prompt_masks', None)
         if prompt_masks is None:
-            pad_token_id = TrainerTools().tokenizer.pad if TrainerTools().tokenizer.pad is not None else (TrainerTools().tokenizer.end if TrainerTools().tokenizer.end is not None else 0)
-            prompt_masks = build_left_pad_attention_mask(prompt_ids, pad_token_id).bool()
+            prompt_masks = build_left_pad_attention_mask(prompt_ids, self._get_pad_token_id()).bool()
         attention_mask = torch.cat((prompt_masks, completion_pad_mask), dim=1)
 
         warmup_stats = {
@@ -451,31 +444,13 @@ class PPOValueWarmupTrainer(PPOTrainer):
                     value_error = value_mean - return_mean
                     completion_len = mb_loss_mask.sum(dim=-1).float().mean()
 
-                is_last_mini_batch = (i + ppo_batch_size >= batch_size)
-                total_mbs = math.ceil(batch_size / ppo_batch_size)
-                mb_idx_0 = i // ppo_batch_size
-                window_start_mb = (mb_idx_0 // self.gradient_accumulation_steps) * self.gradient_accumulation_steps
-                actual_accum_steps = min(self.gradient_accumulation_steps, total_mbs - window_start_mb)
-
-                if self.is_ds:
-                    if is_last_mini_batch:
-                        self.train_model.set_gradient_accumulation_boundary(True)
-                        need_update_step = True
-                    else:
-                        need_update_step = self.train_model.is_gradient_accumulation_boundary()
-
-                    if actual_accum_steps < self.gradient_accumulation_steps:
-                        scale_factor = self.gradient_accumulation_steps / actual_accum_steps
-                        self._backward_loss(total_loss * scale_factor, actual_accum_steps)
-                    else:
-                        self._backward_loss(total_loss, self.gradient_accumulation_steps)
-                else:
-                    micro_batch_idx += 1
-                    need_update_step = (
-                            micro_batch_idx % self.gradient_accumulation_steps == 0
-                            or is_last_mini_batch
-                    )
-                    self._backward_loss(total_loss, actual_accum_steps)
+                micro_batch_idx, need_update_step, is_last_mini_batch = self._step_micro_batch(
+                    loss_unscaled=total_loss,
+                    mini_batch_start=i,
+                    total_samples=batch_size,
+                    micro_batch_size=ppo_batch_size,
+                    micro_batch_idx=micro_batch_idx,
+                )
 
                 warmup_stats["loss"] += total_loss.detach().item()
                 warmup_stats["value_loss"] += value_loss.detach().item()
@@ -561,6 +536,3 @@ class PPOValueWarmupTrainer(PPOTrainer):
                 f"Value warmup target achieved!"
             )
         return stop
-
-    def train(self, destroy_parallel: bool = False):
-        return super().train(destroy_parallel=destroy_parallel)

@@ -170,6 +170,21 @@ def _top_p_warper(
     return scores_processed
 
 
+def _safe_multinomial_sample(logits: torch.Tensor) -> torch.Tensor:
+    """
+    无分支安全多项式采样：
+    避免每步 `isnan(prob).any()` 触发 GPU-CPU 阻塞同步，同时兜底 NaN/Inf 及全零概率行，
+    防止 torch.multinomial 触发 CUDA device-side assert。
+    """
+    prob = logits.float().softmax(dim=-1)
+    invalid_rows = (~torch.isfinite(prob)).any(dim=-1) | (prob.sum(dim=-1) <= 0)
+    safe_prob = torch.nan_to_num(prob, nan=0.0, posinf=0.0, neginf=0.0)
+    safe_prob = torch.where(invalid_rows.unsqueeze(-1), torch.ones_like(safe_prob), safe_prob)
+    sampled_tokens = torch.multinomial(safe_prob, num_samples=1)
+    greedy_tokens = torch.nan_to_num(logits, nan=-float("inf")).argmax(dim=-1, keepdim=True)
+    return torch.where(invalid_rows.unsqueeze(-1), greedy_tokens, sampled_tokens)
+
+
 def _generate(
         model: torch.nn.Module,
         *,
@@ -246,6 +261,8 @@ def _generate(
     full_attention_mask[:, :prompt_len] = attention_mask
 
     gen_device_type = _resolve_device_type(device)
+    has_prompt_padding = (attention_mask == 0).any().item()
+    is_llm_model = isinstance(model, LlmModel)
     current_tokens = tokens
     actual_gen_len = 0
 
@@ -261,8 +278,10 @@ def _generate(
                 'past_key_values': kv_cache,
                 'use_cache': True,
             }
-            if isinstance(model, LlmModel):
+            if is_llm_model:
                 forward_kwargs['logits_to_keep'] = 1
+                if not has_prompt_padding:
+                    forward_kwargs['has_padding'] = False
 
             with autocast(gen_device_type):
                 result = model(current_tokens, **forward_kwargs)
@@ -301,11 +320,7 @@ def _generate(
                     logits = _top_p_warper(logits, top_p)
 
             if multinomial:
-                prob = logits.float().softmax(dim=-1)
-                if torch.isnan(prob).any():
-                    next_token = logits.argmax(dim=-1, keepdim=True)
-                else:
-                    next_token = torch.multinomial(prob, num_samples=1)
+                next_token = _safe_multinomial_sample(logits)
             else:
                 # 返回下标
                 next_token = logits.argmax(dim=-1, keepdim=True)
@@ -449,7 +464,11 @@ def batch_generate(
         suppress_pad_token: bool = True,
         device: Union[str, torch.device, int],
         return_logits: bool = False,
-        auto_prefix_cache: bool = False
+        auto_prefix_cache: bool = False,
+        done_check_interval: int = 16,
+        dynamic_batch_compaction: bool = True,
+        compaction_ratio: float = 0.75,
+        compaction_min_remaining_steps: int = 32
 ):
     if temperature is not None and temperature < 0:
         raise ValueError(f"temperature must be >= 0, got {temperature}")
@@ -558,6 +577,7 @@ def batch_generate(
             }
             if isinstance(model, LlmModel):
                 prefix_kwargs['return_logits'] = False
+                prefix_kwargs['has_padding'] = False
             with torch.inference_mode(), autocast(gen_device_type):
                 model(prefix_tokens, **prefix_kwargs)
             prefilled_len = common_len
@@ -566,22 +586,67 @@ def batch_generate(
     padded_logits = None
     actual_gen_len = 0
     pad_token_tensor = torch.tensor(fill_pad_id, device=device, dtype=torch.long)
+    is_llm_model = isinstance(model, LlmModel)
+    effective_check_interval = 1 if return_logits else max(1, done_check_interval)
+    can_compact = (
+        dynamic_batch_compaction
+        and (not return_logits)
+        and batch_size > 1
+        and end_token is not None
+    )
+    active_attention_mask_buffer = full_attention_mask_buffer
+    active_orig_idx: Optional[torch.Tensor] = None
+    # 维护每条样本当前累计有效 token 数，避免 decode 每步对整段 attention_mask 做 O(B*L) 求和
+    valid_token_counts = active_attention_mask_buffer[:, :prompt_len].long().sum(dim=-1, keepdim=True)
 
     with torch.inference_mode():
         for i in range(max_new_tokens):
-            if done.all():
-                break
+            if i > 0 and (i % effective_check_interval == 0):
+                if can_compact:
+                    active_count = int((~done).sum().item())
+                    if active_count == 0:
+                        break
+                    cur_batch = done.shape[0]
+                    if (
+                        (i >= 2 or group_size == 1)
+                        and cur_batch > 1
+                        and active_count < cur_batch
+                        and active_count <= int(cur_batch * compaction_ratio)
+                        and (max_new_tokens - i) >= compaction_min_remaining_steps
+                    ):
+                        active_idx = (~done).nonzero(as_tuple=True)[0]
+                        kv_cache.select_batch(active_idx)
+                        current_tokens = current_tokens.index_select(0, active_idx)
+                        active_attention_mask_buffer = active_attention_mask_buffer.index_select(0, active_idx)
+                        valid_token_counts = valid_token_counts.index_select(0, active_idx)
+                        done = torch.zeros(active_count, dtype=torch.bool, device=device)
+                        active_orig_idx = (
+                            active_idx
+                            if active_orig_idx is None
+                            else active_orig_idx.index_select(0, active_idx)
+                        )
+                elif done.all():
+                    break
             actual_gen_len = i + 1
 
             if i == 0:
                 current_tokens = orig_tokens[:, prefilled_len:]
                 current_position_ids = position_ids[:, prefilled_len:prompt_len]
-                current_attention_mask = full_attention_mask_buffer[:, :prompt_len]
+                current_attention_mask = active_attention_mask_buffer[:, :prompt_len]
             else:
-                current_attention_mask = full_attention_mask_buffer[:, :prompt_len + i]
-                current_position_ids = (current_attention_mask.sum(dim=-1, keepdim=True).long() - 1).clamp(min=0)
+                current_attention_mask = active_attention_mask_buffer[:, :prompt_len + i]
+                current_position_ids = (valid_token_counts - 1).clamp(min=0)
 
-            is_llm_model = isinstance(model, LlmModel)
+            # 无 prompt 左 padding 时：
+            # - prefill (i == 0) 严格无 padding，可直接跳过 4D 掩码构造；
+            # - decode (i > 0) 在不返回 logits 时，活跃样本全程无 padding，已结束样本输出会被覆盖丢弃，
+            #   传 has_padding=False 可跳过每步 4D 掩码构造并走最快 SDPA 路径。
+            skip_padding_mask = (
+                is_llm_model
+                and (not has_prompt_padding)
+                and (i == 0 or not return_logits)
+            )
+
             with autocast(gen_device_type):
                 if i == 0 and group_size > 1:
                     unique_tokens = current_tokens[::group_size]
@@ -596,6 +661,8 @@ def batch_generate(
                     }
                     if is_llm_model:
                         step_kwargs['logits_to_keep'] = 1
+                        if skip_padding_mask:
+                            step_kwargs['has_padding'] = False
 
                     result = model(unique_tokens, **step_kwargs)
                     logits = result['logits'][:, -1:, :].repeat_interleave(group_size, dim=0)
@@ -608,6 +675,8 @@ def batch_generate(
                     }
                     if is_llm_model:
                         step_kwargs['logits_to_keep'] = 1
+                        if skip_padding_mask:
+                            step_kwargs['has_padding'] = False
 
                     result = model(current_tokens, **step_kwargs)
                     logits = result['logits']
@@ -631,7 +700,10 @@ def batch_generate(
                 logits = _suppress_warper(logits, suppress_tokens)
 
             if repetition_penalty and repetition_penalty != 1.0:
-                current_context = full_sequence_buffer[:, prompt_len:prompt_len + i]
+                if active_orig_idx is None:
+                    current_context = full_sequence_buffer[:, prompt_len:prompt_len + i]
+                else:
+                    current_context = full_sequence_buffer[active_orig_idx, prompt_len:prompt_len + i]
                 logits = _repetition_penalty_warper(
                     logits,
                     current_context,
@@ -654,20 +726,7 @@ def batch_generate(
                     logits = _top_p_warper(logits, top_p)
 
             if multinomial:
-                prob = logits.float().softmax(dim=-1)
-                nan_rows = torch.isnan(prob).any(dim=-1)
-                if nan_rows.any():
-                    greedy_tokens = logits.argmax(dim=-1, keepdim=True)
-                    if nan_rows.all():
-                        next_token_active = greedy_tokens
-                    else:
-                        safe_prob = prob.clone()
-                        safe_prob[nan_rows] = 0.0
-                        safe_prob[nan_rows, 0] = 1.0
-                        sampled_tokens = torch.multinomial(safe_prob, num_samples=1)
-                        next_token_active = torch.where(nan_rows.unsqueeze(-1), greedy_tokens, sampled_tokens)
-                else:
-                    next_token_active = torch.multinomial(prob, num_samples=1)
+                next_token_active = _safe_multinomial_sample(logits)
             else:
                 next_token_active = logits.argmax(dim=-1, keepdim=True)
 
@@ -677,15 +736,24 @@ def batch_generate(
                 next_token_active
             )
 
-            full_sequence_buffer[:, prompt_len + i] = next_token.squeeze(-1)
+            if active_orig_idx is None:
+                full_sequence_buffer[:, prompt_len + i] = next_token.squeeze(-1)
+            else:
+                full_sequence_buffer[active_orig_idx, prompt_len + i] = next_token.squeeze(-1)
             current_tokens = next_token
 
-            new_mask = (~done).long().to(full_attention_mask_buffer.dtype)
-            full_attention_mask_buffer[:, prompt_len + i] = new_mask
+            active_mask = (~done).long()
+            active_attention_mask_buffer[:, prompt_len + i] = active_mask.to(active_attention_mask_buffer.dtype)
+            valid_token_counts = valid_token_counts + active_mask.unsqueeze(-1)
 
             if end_token is not None:
                 new_done = (next_token.squeeze(-1) == end_token)
                 done = done | new_done
+
+    # 降频检查 done.all() 时可能多跑数步全 pad 尾巴，循环结束后用单次规约精确裁齐长度
+    if actual_gen_len > 0 and effective_check_interval > 1:
+        gen_mask = active_attention_mask_buffer[:, prompt_len:prompt_len + actual_gen_len]
+        actual_gen_len = int(gen_mask.any(dim=0).long().sum().item())
 
     final_full_sequences = full_sequence_buffer[:, :prompt_len + actual_gen_len]
 

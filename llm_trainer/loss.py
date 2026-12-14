@@ -1093,3 +1093,241 @@ class GRPOLoss(nn.Module):
             clip_frac = (is_clipped.float() * completion_mask).sum() / completion_mask.sum().clamp(min=1.0)
 
         return loss, clip_frac
+
+
+class MOPDLoss(nn.Module):
+    """
+    多教师在线策略蒸馏 (Multi-Teacher On-Policy Distillation, MOPD) 损失函数。
+
+    支持三种核心在线蒸馏目标，并原生兼容可选混合 RL 优势与参考模型 KL 正则：
+    1. 'reverse_kl': MiMo-V2-Flash / NeMo-RL 标准 Token 级蒸馏优势 + PPO/GRPO 截断替代目标；
+    2. 'k3_kl': 非负 Schulman K3 散度目标（直接反传不含分数函数项，期望梯度等价于方差缩减后的前向 KL，受 forward_kl_max_ratio 上界保护）；
+    3. 'forward_kl': 基于学生在线采样的截断重要性加权前向 KL (Weighted NLL)。
+    """
+    _SUPPORTED_DISTILL_TYPES = ('reverse_kl', 'k3_kl', 'forward_kl')
+
+    def __init__(
+            self,
+            distill_loss_type: str = 'reverse_kl',
+            distill_coef: float = 1.0,
+            clip_eps_low: float = 0.2,
+            clip_eps_high: Optional[float] = 0.28,
+            importance_sampling_level: str = 'token',
+            loss_agg_mode: str = 'token_mean',
+            forward_kl_max_ratio: float = 5.0,
+            ref_kl_beta: float = 0.0,
+            use_bias_correction_kl: bool = True,
+    ):
+        super().__init__()
+        if distill_loss_type not in self._SUPPORTED_DISTILL_TYPES:
+            raise ValueError(
+                f"Unsupported MOPDLoss distill_loss_type: '{distill_loss_type}'. "
+                f"Expected one of {self._SUPPORTED_DISTILL_TYPES}."
+            )
+        if importance_sampling_level not in ('token', 'sequence'):
+            raise ValueError(
+                f"Unsupported importance_sampling_level: '{importance_sampling_level}'. "
+                "Expected 'token' or 'sequence'."
+            )
+        if loss_agg_mode not in ('token_mean', 'seq_mean_token_mean'):
+            raise ValueError(
+                f"Unsupported loss_agg_mode: '{loss_agg_mode}'. "
+                "Expected 'token_mean' or 'seq_mean_token_mean'."
+            )
+        if clip_eps_low < 0:
+            raise ValueError(f"clip_eps_low must be >= 0, got {clip_eps_low}")
+        if clip_eps_high is not None and clip_eps_high < 0:
+            raise ValueError(f"clip_eps_high must be >= 0, got {clip_eps_high}")
+        if forward_kl_max_ratio <= 0:
+            raise ValueError(f"forward_kl_max_ratio must be > 0, got {forward_kl_max_ratio}")
+        if ref_kl_beta < 0:
+            raise ValueError(f"ref_kl_beta must be >= 0, got {ref_kl_beta}")
+
+        self.distill_loss_type = distill_loss_type
+        self.distill_coef = distill_coef
+        self.clip_eps_low = clip_eps_low
+        self.clip_eps_high = clip_eps_high if clip_eps_high is not None else clip_eps_low
+        self.importance_sampling_level = importance_sampling_level
+        self.loss_agg_mode = loss_agg_mode
+        self.forward_kl_max_ratio = forward_kl_max_ratio
+        self.ref_kl_beta = ref_kl_beta
+        self.use_bias_correction_kl = use_bias_correction_kl
+
+    def forward(
+            self,
+            log_probs: torch.Tensor,
+            old_log_probs: torch.Tensor,
+            teacher_log_probs: torch.Tensor,
+            completion_mask: torch.Tensor,
+            distill_advantages: Optional[torch.Tensor] = None,
+            rl_advantages: Optional[torch.Tensor] = None,
+            sample_weights: Optional[torch.Tensor] = None,
+            ref_log_probs: Optional[torch.Tensor] = None,
+            avg_tokens_per_micro_batch: Optional[float] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        log_probs = log_probs.float()
+        old_log_probs = old_log_probs.float()
+        teacher_log_probs = teacher_log_probs.float()
+        completion_mask = completion_mask.float()
+        if ref_log_probs is not None:
+            ref_log_probs = ref_log_probs.float()
+
+        valid_bool = completion_mask.bool()
+        teacher_valid = valid_bool & torch.isfinite(teacher_log_probs)
+        safe_teacher_log_probs = torch.where(teacher_valid, teacher_log_probs, torch.zeros_like(teacher_log_probs))
+        safe_log_probs = torch.where(valid_bool, log_probs, torch.zeros_like(log_probs))
+        log_ratio = torch.where(valid_bool, log_probs - old_log_probs, torch.zeros_like(log_probs))
+        log_ratio = torch.clamp(log_ratio, min=-20.0, max=20.0)
+
+        if self.importance_sampling_level == 'sequence':
+            seq_log_iw = log_ratio.sum(-1, keepdim=True) / completion_mask.sum(-1, keepdim=True).clamp(min=1.0)
+            seq_log_iw = torch.clamp(seq_log_iw, min=-20.0, max=20.0)
+            # GSPO-token 直通写法：前向值与截断保持序列级比率 s_b，反向梯度仍沿各 Token 自身 log_probs 回传，
+            # 防止逐 Token 蒸馏/PRM 优势在 sequence IS 下坍缩为序列均值
+            log_iw = torch.where(
+                valid_bool,
+                (safe_log_probs - safe_log_probs.detach()) + seq_log_iw.detach(),
+                torch.zeros_like(log_probs),
+            )
+        else:
+            log_iw = log_ratio
+
+        raw_coef = torch.exp(log_iw)
+        use_clip = (self.clip_eps_low > 0.0) or (self.clip_eps_high > 0.0)
+        coef_clipped = (
+            torch.clamp(raw_coef, 1.0 - self.clip_eps_low, 1.0 + self.clip_eps_high)
+            if use_clip
+            else raw_coef
+        )
+
+        if sample_weights is None:
+            w_sample = torch.ones((log_probs.size(0), 1), dtype=torch.float32, device=log_probs.device)
+        else:
+            w_sample = sample_weights.float().view(-1, 1)
+
+        if rl_advantages is not None:
+            rl_adv = rl_advantages.float()
+            if rl_adv.dim() == 1:
+                rl_adv = rl_adv.unsqueeze(-1)
+        else:
+            rl_adv = None
+
+        pg_adv_for_clip: Optional[torch.Tensor] = None
+
+        if self.distill_loss_type == 'reverse_kl':
+            if distill_advantages is None:
+                raw_diff = torch.where(teacher_valid, safe_teacher_log_probs - old_log_probs, torch.zeros_like(log_probs))
+                d_adv = raw_diff.detach() * w_sample * self.distill_coef
+            else:
+                d_adv = distill_advantages.float()
+                if d_adv.dim() == 1:
+                    d_adv = d_adv.unsqueeze(-1)
+
+            total_adv = d_adv + rl_adv if rl_adv is not None else d_adv
+            safe_adv = torch.where(valid_bool, total_adv, torch.zeros_like(log_probs))
+            if use_clip:
+                per_token_loss = -torch.min(raw_coef * safe_adv, coef_clipped * safe_adv)
+            else:
+                per_token_loss = -(raw_coef * safe_adv)
+            pg_adv_for_clip = safe_adv
+
+        elif self.distill_loss_type == 'k3_kl':
+            k3_max_ratio = max(self.forward_kl_max_ratio, 1.0)
+            k3_max_log_ratio = math.log(k3_max_ratio)
+            teacher_log_ratio = torch.where(
+                teacher_valid,
+                safe_teacher_log_probs - log_probs,
+                torch.zeros_like(log_probs),
+            )
+            teacher_log_ratio = torch.clamp(teacher_log_ratio, min=-20.0, max=100.0)
+            # 对 r > r_max 做 C^1 连续线性延拓：非负、凸且处处可导，既防止 exp 爆炸又保留封顶梯度 (k3_max_ratio - 1)
+            r_clamped = torch.clamp(teacher_log_ratio, max=k3_max_log_ratio)
+            r_excess = (teacher_log_ratio - k3_max_log_ratio).clamp(min=0.0)
+            k3_val = (torch.exp(r_clamped) - r_clamped - 1.0) + (k3_max_ratio - 1.0) * r_excess
+            per_token_teacher_k3 = torch.where(
+                teacher_valid,
+                k3_val,
+                torch.zeros_like(log_probs),
+            )
+            if self.use_bias_correction_kl:
+                kl_upper = 1.0 + self.clip_eps_high if use_clip else 5.0
+                per_token_teacher_k3 = per_token_teacher_k3 * torch.clamp(raw_coef.detach(), max=kl_upper)
+            per_token_loss = self.distill_coef * w_sample * per_token_teacher_k3
+
+            if rl_adv is not None:
+                safe_rl_adv = torch.where(valid_bool, rl_adv, torch.zeros_like(log_probs))
+                rl_loss = -torch.min(raw_coef * safe_rl_adv, coef_clipped * safe_rl_adv) if use_clip else -(raw_coef * safe_rl_adv)
+                per_token_loss = per_token_loss + rl_loss
+                pg_adv_for_clip = safe_rl_adv
+
+        elif self.distill_loss_type == 'forward_kl':
+            iw_teacher_log = torch.where(
+                teacher_valid,
+                safe_teacher_log_probs - old_log_probs,
+                torch.zeros_like(log_probs),
+            )
+            iw_teacher_log = torch.clamp(iw_teacher_log, min=-20.0, max=20.0)
+            iw_teacher = torch.where(
+                teacher_valid,
+                torch.clamp(torch.exp(iw_teacher_log), max=self.forward_kl_max_ratio),
+                torch.zeros_like(log_probs),
+            ).detach()
+            per_token_loss = -self.distill_coef * w_sample * iw_teacher * safe_log_probs
+
+            if rl_adv is not None:
+                safe_rl_adv = torch.where(valid_bool, rl_adv, torch.zeros_like(log_probs))
+                rl_loss = -torch.min(raw_coef * safe_rl_adv, coef_clipped * safe_rl_adv) if use_clip else -(raw_coef * safe_rl_adv)
+                per_token_loss = per_token_loss + rl_loss
+                pg_adv_for_clip = safe_rl_adv
+        else:
+            raise ValueError(f"Unknown distill_loss_type: {self.distill_loss_type}")
+
+        if self.ref_kl_beta != 0.0 and ref_log_probs is not None:
+            ref_log_ratio = torch.where(valid_bool, ref_log_probs - log_probs, torch.zeros_like(log_probs))
+            ref_log_ratio = torch.clamp(ref_log_ratio, min=-20.0, max=20.0)
+            per_token_ref_kl = torch.where(
+                valid_bool,
+                torch.exp(ref_log_ratio) - ref_log_ratio - 1.0,
+                torch.zeros_like(log_probs),
+            )
+            if self.use_bias_correction_kl:
+                kl_upper = 1.0 + self.clip_eps_high if use_clip else 5.0
+                per_token_ref_kl = per_token_ref_kl * torch.clamp(raw_coef.detach(), max=kl_upper)
+            per_token_loss = per_token_loss + self.ref_kl_beta * per_token_ref_kl
+
+        masked_loss = torch.where(valid_bool, per_token_loss, torch.zeros_like(completion_mask))
+        seq_token_counts = completion_mask.sum(-1)
+
+        if self.loss_agg_mode == 'seq_mean_token_mean':
+            valid_seq_denom = _get_global_valid_token_denom((seq_token_counts > 0).float().sum())
+            loss = (masked_loss.sum(-1) / seq_token_counts.clamp(min=1.0)).sum() / valid_seq_denom
+        else:
+            if avg_tokens_per_micro_batch is not None and avg_tokens_per_micro_batch > 0:
+                loss = masked_loss.sum() / avg_tokens_per_micro_batch
+            else:
+                loss = masked_loss.sum() / _get_global_valid_token_denom(completion_mask.sum())
+
+        # 保持计算图与 log_probs 连通，防止单卡全空 mask 导致 ZeRO-3 反向梯度断连
+        loss = loss + log_probs.reshape(-1)[:0].sum().to(loss.dtype)
+
+        with torch.no_grad():
+            mask_denom = completion_mask.sum().clamp(min=1.0)
+            t_log_ratio = torch.where(teacher_valid, safe_teacher_log_probs - log_probs, torch.zeros_like(log_probs))
+            t_log_ratio = torch.clamp(t_log_ratio, min=-20.0, max=20.0)
+            teacher_kl_per_token = torch.where(
+                teacher_valid,
+                torch.exp(t_log_ratio) - t_log_ratio - 1.0,
+                torch.zeros_like(log_probs),
+            )
+            teacher_kl = teacher_kl_per_token.sum() / mask_denom
+
+            if pg_adv_for_clip is not None and use_clip:
+                is_clipped = (
+                    ((pg_adv_for_clip > 0) & (raw_coef > 1.0 + self.clip_eps_high)) |
+                    ((pg_adv_for_clip < 0) & (raw_coef < 1.0 - self.clip_eps_low))
+                )
+                clip_frac = (is_clipped.float() * completion_mask).sum() / mask_denom
+            else:
+                clip_frac = torch.zeros((), device=log_probs.device, dtype=torch.float32)
+
+        return loss, clip_frac, teacher_kl

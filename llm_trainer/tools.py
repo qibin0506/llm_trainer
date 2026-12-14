@@ -81,7 +81,7 @@ def estimate_data_size(
     Args:
         file_dataset (FileDataset): 文件数据集对象。
         block_size (int): 序列最大长度。
-        type (str): 训练阶段类型 ('pretrain', 'sft', 'dpo', 'ppo', 'grpo')。
+        type (str): 训练阶段类型 ('pretrain', 'sft', 'dpo', 'ppo', 'grpo', 'mopd')。
         return_per_file (bool): 若为 True，返回各文件独立的样本量列表 [len_f0, len_f1, ...]；
                                若为 False，返回总样本量 int（保持向后兼容）。
     """
@@ -99,7 +99,7 @@ def estimate_data_size(
         for idx in range(files_count):
             dataset = DPODataset(file_dataset[idx], block_size)
             file_sizes.append(len(dataset))
-    elif stage_type in ('grpo', 'gspo', 'ppo', 'ppo_value_warmup'):
+    elif stage_type in ('grpo', 'gspo', 'ppo', 'ppo_value_warmup', 'mopd'):
         from .dataset import RLDataset
         for idx in range(files_count):
             dataset = RLDataset(file_dataset[idx])
@@ -116,7 +116,7 @@ def estimate_data_size(
     else:
         raise ValueError(
             f"Unsupported dataset type: '{type}'. "
-            "Expected one of ('pretrain', 'midtrain', 'sft', 'dpo', 'ppo', 'ppo_value_warmup', 'grpo', 'gspo')."
+            "Expected one of ('pretrain', 'midtrain', 'sft', 'dpo', 'ppo', 'ppo_value_warmup', 'grpo', 'gspo', 'mopd')."
         )
 
     if return_per_file:
@@ -213,6 +213,19 @@ def compute_lr_scheduler_steps(
         micro_batches_per_grpo_epoch = math.ceil((batch_size * group_size) / grpo_batch_size)
         updates_per_grpo_epoch = math.ceil(micro_batches_per_grpo_epoch / gradient_accumulation_steps)
         updates_per_dataloader_batch = grpo_epochs * updates_per_grpo_epoch
+
+        dataloader_batches_per_gpu = epochs * sum(batches_per_file)
+        train_batch_per_world = dataloader_batches_per_gpu * updates_per_dataloader_batch
+    elif stage == 'mopd':
+        mopd_epochs = kwargs.get('mopd_epochs', 1)
+        group_size = kwargs.get('group_size', 1)
+        mopd_batch_size = kwargs.get('mopd_batch_size', 1)
+        if mopd_batch_size <= 0:
+            raise ValueError(f"mopd_batch_size must be > 0, got {mopd_batch_size}")
+
+        micro_batches_per_mopd_epoch = math.ceil((batch_size * group_size) / mopd_batch_size)
+        updates_per_mopd_epoch = math.ceil(micro_batches_per_mopd_epoch / gradient_accumulation_steps)
+        updates_per_dataloader_batch = mopd_epochs * updates_per_mopd_epoch
 
         dataloader_batches_per_gpu = epochs * sum(batches_per_file)
         train_batch_per_world = dataloader_batches_per_gpu * updates_per_dataloader_batch

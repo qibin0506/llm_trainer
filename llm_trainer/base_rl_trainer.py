@@ -9,6 +9,7 @@ import torch.distributed as dist
 from torch.utils.data import Dataset
 import torch.nn as nn
 import torch.nn.functional as F
+from llm_model import LlmModel, ModelConfig
 
 from .base_trainer import BaseTrainer
 from .dataset import RLDataset
@@ -30,7 +31,7 @@ from .partition_utils import unwrap_model_for_generation, zero3_trace_guard, add
 
 class BaseRLTrainer(BaseTrainer):
     """
-    强化学习训练器公共基类 (PPO / GRPO / Value Warmup 共享基础设施)。
+    强化学习训练器公共基类 (PPO / GRPO / MOPD / Value Warmup 共享基础设施)。
 
     统一封装：
     - 冻结参考/策略模型初始化与 fused log-prob head 挂载
@@ -45,7 +46,7 @@ class BaseRLTrainer(BaseTrainer):
             self,
             *,
             train_config: TrainConfig,
-            reward_func: RewardFun,
+            reward_func: Optional[RewardFun] = None,
             eval_prompts: List[str],
             generation_service: Optional[GenerationService] = None,
             gradient_accumulation_steps: int = 1,
@@ -154,10 +155,45 @@ class BaseRLTrainer(BaseTrainer):
         if self.chunked_log_probs_size is not None:
             add_fused_log_prob_head(model, chunk_size=self.chunked_log_probs_size)
 
-    def _init_frozen_model(self, weights_path: Optional[str] = None) -> nn.Module:
-        parallel_kwargs = self._init_ref_model_args(self.train_config.model_config)
+    def _init_frozen_model(
+            self,
+            weights_path: Optional[str] = None,
+            model_config: Optional[ModelConfig] = None,
+            offload_to_cpu: bool = False,
+    ) -> nn.Module:
+        target_model_config = model_config if model_config is not None else self.train_config.model_config
+        parallel_kwargs = self._init_ref_model_args(target_model_config)
+        is_zero3 = (
+            self.is_ds
+            and parallel_kwargs is not None
+            and parallel_kwargs.get("zero_optimization", {}).get("stage", 0) == 3
+        )
+
+        if offload_to_cpu and not is_zero3:
+            model = LlmModel(target_model_config)
+            disable_dropout_in_model(model)
+            model.eval()
+            for param in model.parameters():
+                param.requires_grad = False
+
+            if weights_path:
+                self._load_external_weights(model, weights_path)
+            self._check_add_fused_head(model)
+            model._offloaded_to_cpu = True
+            return model
+
+        if offload_to_cpu and is_zero3 and TrainerTools().parallel.is_main_process:
+            Logger.std_log(
+                "[Info] `offload_teachers_to_cpu=True` is ignored under DeepSpeed ZeRO-3, "
+                "where parameter sharding/offloading is managed natively by ZeRO-3 `ds_config`."
+            )
+
         with self._new_model_context(parallel_kwargs):
-            model = self._new_model(self.train_config)
+            if model_config is not None:
+                model = LlmModel(target_model_config)
+                disable_dropout_in_model(model)
+            else:
+                model = self._new_model(self.train_config)
 
         model.eval()
         for param in model.parameters():
@@ -222,6 +258,7 @@ class BaseRLTrainer(BaseTrainer):
             completion_ids: torch.Tensor,
             completion_mask: Optional[torch.Tensor] = None,
             batch_size: Optional[int] = None,
+            temperature: Optional[float] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
         """
         单模型 Completion LogProbs 前向计算：
@@ -230,7 +267,8 @@ class BaseRLTrainer(BaseTrainer):
         """
         is_no_grad = not torch.is_grad_enabled()
         use_fused = (self.chunked_log_probs_size is not None)
-        temperature = (self.rl_generate_config.temperature if self.rl_generate_config is not None else None) or 1.0
+        if temperature is None:
+            temperature = (self.rl_generate_config.temperature if self.rl_generate_config is not None else None) or 1.0
 
         def _step_forward(inp_ids, att_mask, comp_ids, comp_mask):
             guard = zero3_trace_guard(model) if is_no_grad else nullcontext()
@@ -291,6 +329,7 @@ class BaseRLTrainer(BaseTrainer):
 
         prompt_ids = [item["prompt"] for item in batch_data]
         gt_answer_ids = [item["answer"] for item in batch_data]
+        domains = [item.get("domain", None) for item in batch_data]
 
         padded_prompt_ids = left_pad_sequence(prompt_ids, padding_value=pad_token_id).to(device)
         prompt_len = padded_prompt_ids.shape[1]
@@ -490,6 +529,7 @@ class BaseRLTrainer(BaseTrainer):
         return {
             'prompt_ids': prompt_ids,
             'gt_answer_ids': gt_answer_ids,
+            'domains': domains,
             'group_size': group_size,
             'padded_prompt_ids': padded_prompt_ids,
             'prompt_masks': prompt_masks,

@@ -420,9 +420,25 @@ def _reset_zero3_state_machine(model: nn.Module) -> None:
         if hasattr(optimizer_offload, "partition_all_parameters"):
             optimizer_offload.partition_all_parameters()
 
-        # 3. 强制作废无 backward 的残缺 Trace 队列
-        if hasattr(optimizer_offload, "param_coordinator"):
-            coordinator = optimizer_offload.param_coordinator
+        # 3. 强制作废无 backward 的残缺 Trace 队列（兼容区分 training/eval coordinator 的 DeepSpeed 版本）
+        coordinators = []
+        if hasattr(optimizer_offload, "param_coordinator") and optimizer_offload.param_coordinator is not None:
+            coordinators.append(optimizer_offload.param_coordinator)
+        if hasattr(optimizer_offload, "get_param_coordinator"):
+            for is_training in (True, False):
+                try:
+                    coord = optimizer_offload.get_param_coordinator(training=is_training)
+                    if coord is not None:
+                        coordinators.append(coord)
+                except Exception:
+                    pass
+
+        seen_coord_ids = set()
+        for coordinator in coordinators:
+            coord_id = id(coordinator)
+            if coord_id in seen_coord_ids:
+                continue
+            seen_coord_ids.add(coord_id)
             if hasattr(coordinator, "is_invalid_trace") and not coordinator.is_invalid_trace():
                 coordinator._invalidate_trace()
     except Exception as e:

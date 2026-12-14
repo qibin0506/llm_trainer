@@ -497,6 +497,150 @@ class GRPOConfig:
 
 
 @dataclass(kw_only=True)
+class TeacherConfig:
+    """
+    MOPD 单个领域教师模型配置。
+
+    Args:
+        weights_path (`Optional[str]`): 本地冻结教师模型的权重路径（目录或单文件）。使用外部 teacher_log_prob_service 时可为 None。
+        model_config (`Optional[ModelConfig]`): 教师模型架构配置。若为 None 则默认复用学生模型的 train_config.model_config；支持异构尺寸/架构（需共享同一 Tokenizer 词表）。
+        weight (`float`): 该领域教师的蒸馏权重系数，默认 1.0，可用于调节多领域之间的梯度占比。
+        temperature (`Optional[float]`): 计算该教师 LogProbs 时的温度。若为 None 则回退至 MOPDConfig.teacher_temperature 或 rollout generate_config.temperature。
+    """
+    weights_path: Optional[str] = None
+    model_config: Optional[ModelConfig] = None
+    weight: float = 1.0
+    temperature: Optional[float] = None
+
+    def __post_init__(self):
+        if self.weight < 0:
+            raise ValueError(f"TeacherConfig.weight must be >= 0, got {self.weight}")
+        if self.temperature is not None and self.temperature <= 0:
+            raise ValueError(f"TeacherConfig.temperature must be > 0, got {self.temperature}")
+
+
+@dataclass(kw_only=True)
+class MOPDConfig:
+    """
+    多教师在线策略蒸馏 (Multi-Teacher On-Policy Distillation, MOPD) 训练配置。
+    通过学生模型在线 Rollout 采样 + 多领域专家教师逐 Token LogProb 打分（Reverse KL / K3 KL / Forward KL），
+    将多个独立领域专家（如数学、代码、指令遵循、Agent 等）统一融合到单个通用学生模型中，
+    并可选结合外部 RewardFun 进行混合蒸馏 + RL 训练（Hybrid MOPD + RL）。
+
+    Args:
+        mopd_epochs (`int`): 同一批 Rollout 数据的复用更新轮数。
+        mopd_batch_size (`int`): 模型前向/反向的微批次大小。
+        group_size (`int`): 对同一个 Prompt 并行生成的候选回答数量。纯 MOPD 可设为 1，开启多样本方差缩减或结合混合 RL 组归一化时可设为 > 1。
+        teachers (`Dict[str, TeacherConfig]`): 领域名到教师配置的映射字典（如 `{'math': TeacherConfig(...), 'code': TeacherConfig(...)}`）。使用外部 `teacher_log_prob_service` 时可留空或仅用于配置各领域权重与温度。
+        default_teacher (`Optional[str]`): 当样本未标注 `domain` 或标注的领域不在 `teachers` 中时的默认回退教师名。若为 None 且 `teachers` 仅含单个教师，则自动回退到该唯一教师。
+        offload_teachers_to_cpu (`bool`): 非 ZeRO-3 模式下，是否将本地教师模型常驻 CPU 并在 Rollout 评分阶段按领域逐个换入设备计算，大幅节省多教师显存占用。
+        ref_model_weights_path (`Optional[str]`): 可选参考模型权重路径，仅在 `ref_kl_beta > 0` 时生效，用于额外锚定初始学生策略。
+        gradient_accumulation_steps (`int`): 梯度累积步数。
+        chunked_log_probs_size (`Optional[int]`): Token 序列维度（LM Head 投影）的分块大小，避免物化 `[B, S, V]` 巨额 Logits 显存，同时作用于学生与本地教师模型。
+        rollout_eval_batch_size (`Optional[int]`): 样本 Batch 维度（Backbone 主干前向）的分块大小，用于降低 Rollout 评估阶段学生与教师前向的显存峰值。
+        distill_loss_type (`str`): 蒸馏损失类型，支持 'reverse_kl' (默认, MiMo-V2-Flash / NeMo-RL 标准 Token 级蒸馏优势), 'k3_kl' (非负 Schulman K3 散度目标，直接反传期望梯度等价于方差缩减前向 KL，受 forward_kl_max_ratio 上界平滑保护), 'forward_kl' (重要性加权前向 KL)。
+        distill_coef (`float`): 蒸馏损失 / 蒸馏优势的全局权重系数。
+        teacher_temperature (`Optional[float]`): 教师模型全局默认温度。若为 None 则与 `generate_config.temperature` 保持一致。
+        distill_gamma (`float`): 蒸馏优势的因果时间折扣因子。默认 0.0 表示即时 Token 级低方差优势；设为 (0, 1] 时沿序列反向累积折现未来 KL (Reward-to-Go)。
+        normalize_advantages (`str`): 蒸馏优势归一化策略，支持 'none' (默认，保留原始对数概率差), 'batch' (全局批内跨卡标准化), 'domain' (DN-MOPD 按领域独立跨卡标准化)。
+        advantage_clip (`Optional[float]`): 可选的 Token 级蒸馏优势绝对值截断阈值（如 10.0），防止极端离群 Token 引发梯度爆炸。
+        loss_clip_eps (`float`): 重要性采样比率下限裁剪阈值 epsilon_low（设为 0 且 loss_clip_eps_high == 0 时关闭裁剪）。
+        loss_clip_eps_high (`Optional[float]`): 重要性采样比率上限裁剪阈值 epsilon_high（若为 None 则默认等于 loss_clip_eps）。
+        loss_importance_sampling_level (`str`): 重要性采样计算层级，支持 'token' 或 'sequence'。
+        loss_agg_mode (`str`): 损失聚合模式，支持 'token_mean'（逐 Token 归一化，推荐）或 'seq_mean_token_mean'（先序列内平均再按样本平均）。
+        token_level_loss_norm (`str`): 当 `loss_agg_mode == 'token_mean'` 时的 Token 归一化策略，支持 'global'（按全局累积窗口有效 Token 总量归一化）或 'micro_batch'。
+        forward_kl_max_ratio (`float`): `distill_loss_type == 'forward_kl'` 时重要性权重 pi_T / pi_old 的最大截断上界。
+        ref_kl_beta (`float`): 对初始参考模型 (`ref_model`) 的额外 KL 正则惩罚系数，默认 0.0（关闭，无需加载参考模型）。
+        use_bias_correction_kl (`bool`): 是否对 `k3_kl` 和 `ref_kl` 施加截断重要性采样偏置修正。
+        rl_reward_coef (`float`): 可选混合 RL 奖励优势权重系数。设为 > 0 且传入 `reward_func` 时启用 Hybrid MOPD + RL。
+        rl_gamma (`float`): 混合 RL 模式下多轮 / 2D PRM 过程奖励的时间折扣因子。
+        rl_scale_rewards (`bool`): 混合 RL 模式下是否在组/批优势计算中除以标准差。
+        missing_eos_penalty (`Optional[float]`): 未生成 EOS 结束符的惩罚值（混合 RL 模式下扣除 RL 奖励；纯 MOPD 模式下若显式设置，将在最后一个有效 Token 的蒸馏优势上施加惩罚）。
+        generate_config (`GenerateConfig`): Rollout 采样生成解码策略 (RL/OPD 默认 top_p=1.0 保证采样与求值无偏)。
+    """
+    mopd_epochs: int = 1
+    mopd_batch_size: int
+    group_size: int = 1
+    teachers: Dict[str, TeacherConfig] = field(default_factory=dict)
+    default_teacher: Optional[str] = None
+    offload_teachers_to_cpu: bool = False
+    ref_model_weights_path: Optional[str] = None
+    gradient_accumulation_steps: int = 1
+    chunked_log_probs_size: Optional[int] = None
+    rollout_eval_batch_size: Optional[int] = None
+    distill_loss_type: str = 'reverse_kl'
+    distill_coef: float = 1.0
+    teacher_temperature: Optional[float] = None
+    distill_gamma: float = 0.0
+    normalize_advantages: str = 'none'
+    advantage_clip: Optional[float] = None
+    loss_clip_eps: float = 0.2
+    loss_clip_eps_high: Optional[float] = 0.28
+    loss_importance_sampling_level: str = 'token'
+    loss_agg_mode: str = 'token_mean'
+    token_level_loss_norm: str = 'global'
+    forward_kl_max_ratio: float = 5.0
+    ref_kl_beta: float = 0.0
+    use_bias_correction_kl: bool = True
+    rl_reward_coef: float = 0.0
+    rl_gamma: float = 1.0
+    rl_scale_rewards: bool = True
+    missing_eos_penalty: Optional[float] = None
+    generate_config: GenerateConfig = field(default_factory=lambda: GenerateConfig(top_p=1.0))
+
+    def __post_init__(self):
+        if self.mopd_epochs <= 0:
+            raise ValueError(f"MOPDConfig.mopd_epochs must be > 0, got {self.mopd_epochs}")
+        if self.mopd_batch_size <= 0:
+            raise ValueError(f"MOPDConfig.mopd_batch_size must be > 0, got {self.mopd_batch_size}")
+        if self.group_size <= 0:
+            raise ValueError(f"MOPDConfig.group_size must be > 0, got {self.group_size}")
+        if self.distill_loss_type not in ('reverse_kl', 'k3_kl', 'forward_kl'):
+            raise ValueError(
+                f"Unsupported MOPDConfig.distill_loss_type '{self.distill_loss_type}', "
+                "expected one of ('reverse_kl', 'k3_kl', 'forward_kl')"
+            )
+        if self.distill_coef < 0:
+            raise ValueError(f"MOPDConfig.distill_coef must be >= 0, got {self.distill_coef}")
+        if self.teacher_temperature is not None and self.teacher_temperature <= 0:
+            raise ValueError(f"MOPDConfig.teacher_temperature must be > 0, got {self.teacher_temperature}")
+        if not (0.0 <= self.distill_gamma <= 1.0):
+            raise ValueError(f"MOPDConfig.distill_gamma must be in [0.0, 1.0], got {self.distill_gamma}")
+        if self.normalize_advantages not in ('none', 'batch', 'domain'):
+            raise ValueError(
+                f"Unsupported MOPDConfig.normalize_advantages '{self.normalize_advantages}', "
+                "expected one of ('none', 'batch', 'domain')"
+            )
+        if self.advantage_clip is not None and self.advantage_clip <= 0:
+            raise ValueError(f"MOPDConfig.advantage_clip must be > 0, got {self.advantage_clip}")
+        if self.loss_clip_eps < 0:
+            raise ValueError(f"MOPDConfig.loss_clip_eps must be >= 0, got {self.loss_clip_eps}")
+        if self.loss_clip_eps_high is not None and self.loss_clip_eps_high < 0:
+            raise ValueError(f"MOPDConfig.loss_clip_eps_high must be >= 0, got {self.loss_clip_eps_high}")
+        if self.loss_importance_sampling_level not in ('token', 'sequence'):
+            raise ValueError(
+                f"Unsupported MOPDConfig.loss_importance_sampling_level '{self.loss_importance_sampling_level}', "
+                "expected 'token' or 'sequence'"
+            )
+        if self.loss_agg_mode not in ('token_mean', 'seq_mean_token_mean'):
+            raise ValueError(
+                f"Unsupported MOPDConfig.loss_agg_mode '{self.loss_agg_mode}', "
+                "expected 'token_mean' or 'seq_mean_token_mean'"
+            )
+        if self.token_level_loss_norm not in ('global', 'micro_batch'):
+            raise ValueError(
+                f"Unsupported MOPDConfig.token_level_loss_norm '{self.token_level_loss_norm}', "
+                "expected 'global' or 'micro_batch'"
+            )
+        if self.forward_kl_max_ratio <= 0:
+            raise ValueError(f"MOPDConfig.forward_kl_max_ratio must be > 0, got {self.forward_kl_max_ratio}")
+        if self.ref_kl_beta < 0:
+            raise ValueError(f"MOPDConfig.ref_kl_beta must be >= 0, got {self.ref_kl_beta}")
+        if self.rl_reward_coef < 0:
+            raise ValueError(f"MOPDConfig.rl_reward_coef must be >= 0, got {self.rl_reward_coef}")
+
+
+@dataclass(kw_only=True)
 class TrainConfig:
     """
     全局训练入口参数配置项。控制训练的所有核心层级调度。
@@ -519,6 +663,7 @@ class TrainConfig:
         dpo_config (`Optional[DPOConfig]`): 使用 DPOTrainer 时的对齐微调配置组。
         ppo_config (`Optional[PPOConfig]`): 使用 PPOTrainer 时的强化学习微调配置组。
         grpo_config (`Optional[GRPOConfig]`): 使用 GRPOTrainer 时的核心组相关强化学习微调配置组。
+        mopd_config (`Optional[MOPDConfig]`): 使用 MOPDTrainer 时的多教师在线策略蒸馏配置组。
     """
     n_epochs: int
     batch_size: int
@@ -542,6 +687,7 @@ class TrainConfig:
     dpo_config: Optional[DPOConfig] = None
     ppo_config: Optional[PPOConfig] = None
     grpo_config: Optional[GRPOConfig] = None
+    mopd_config: Optional[MOPDConfig] = None
 
     def __post_init__(self):
         if self.is_gradient_checkpointing and self.ds_config is not None and self.ds_config.activation_checkpointing is None:
@@ -606,7 +752,7 @@ class GenerationService(Protocol):
             model (torch.nn.Module): 传入的正在执行训练的模型实例（可能已被 DeepSpeed 封装）。
             prompt_ids (torch.Tensor): 待生成的一组 Prompt 文本。Shape: [batch_size]。
             generate_config (GenerateConfig): 生成解码控制配置（如 temp, top_p, top_k 等）。
-            task_type (str): 调用任务上下文类型，如 'eval', 'ppo', 'grpo'。
+            task_type (str): 调用任务上下文类型，如 'eval', 'ppo', 'grpo', 'mopd'。
 
         Returns:
              Dict[str, Any]:
@@ -614,5 +760,53 @@ class GenerationService(Protocol):
                     - 'completions' (List[List[int]]): 包含完整交互轨迹的 Token ID 序列。
                     - 'dones' (Optional[List[bool]]): 每个样本最终的环境终止状态标志。
                     - 'generation_masks' (Optional[List[List[bool]]]): 精确标记哪些 Token 是模型生成的 (True) 以及哪些是环境反馈的 (False)。
+        """
+        ...
+
+
+class TeacherLogProbService(Protocol):
+    def __call__(
+            self,
+            input_ids: torch.Tensor,
+            attention_mask: Optional[torch.Tensor],
+            completion_ids: torch.Tensor,
+            completion_mask: torch.Tensor,
+            teacher_names: List[str],
+            temperature: float,
+    ) -> torch.Tensor:
+        """
+        外部自定义教师 LogProbs 打分服务接口（适用于超大教师模型通过 vLLM/SGLang/独立集群远程部署的场景）。
+
+        Args:
+            input_ids (torch.Tensor): 完整拼接序列 (Prompt + Completion)，形状 `[N, seq_len]`。
+            attention_mask (Optional[torch.Tensor]): 注意力掩码，形状 `[N, seq_len]`。
+            completion_ids (torch.Tensor): 学生生成的补全 Token IDs，形状 `[N, comp_len]`。
+            completion_mask (torch.Tensor): 有效 Action Token 掩码，形状 `[N, comp_len]`。
+            teacher_names (List[str]): 长度为 `N` 的列表，指明每条样本路由到的目标领域教师名。
+            temperature (float): 默认打分温度。
+
+        Returns:
+            torch.Tensor: 教师模型对每个 Completion Token 的 log_probs，形状 `[N, comp_len]`。
+        """
+        ...
+
+
+class TeacherRouter(Protocol):
+    def __call__(
+            self,
+            prompt_ids: torch.Tensor,
+            gt_answer_ids: Optional[torch.Tensor],
+            domain: Optional[str],
+    ) -> str:
+        """
+        自定义领域教师路由函数，根据样本 Prompt / GT Answer / 数据集 domain 字段动态决定该样本使用的教师名。
+
+        Args:
+            prompt_ids (torch.Tensor): 单条样本原始 Prompt Token IDs。
+            gt_answer_ids (Optional[torch.Tensor]): 单条样本真值 Token IDs（若有）。
+            domain (Optional[str]): 数据集记录中携带的 domain / teacher 字段（若有）。
+
+        Returns:
+            str: 目标教师名称（需对应 `MOPDConfig.teachers` 中的键，或外部 `teacher_log_prob_service` 可识别的教师标识）。
         """
         ...

@@ -363,24 +363,27 @@ class DPODataset(Dataset):
 
 class RLDataset(Dataset):
     """
-        适用于RL阶段（例如：PPO、GRPO、GSPO），数据格式支持jsonl和pkl，如果是jsonl，则会在getitem阶段encode成token
+        适用于RL与在线蒸馏阶段（例如：PPO、GRPO、GSPO、MOPD），数据格式支持jsonl和pkl，如果是jsonl，则会在getitem阶段encode成token
+        可选携带 'domain'字段用于 MOPD 多教师领域路由。
         npy: [
-                {'prompt': xxx, 'answer': xxx},
-                {'prompt': xxx, 'answer': xxx},
+                {'prompt': xxx, 'answer': xxx, 'domain': 'math'},
+                {'prompt': xxx, 'answer': xxx, 'domain': 'code'},
              ]
         jsonl: {'prompt':
                     [{'role': 'system', 'content': 'system_content'},
-                    {'role': 'user', 'content': 'user_content'}]
-                'answer': '10'
+                    {'role': 'user', 'content': 'user_content'}],
+                'answer': '10',
+                'domain': 'math'
                }\n
                {'prompt':
                     [{'role': 'system', 'content': 'system_content'},
-                    {'role': 'user', 'content': 'user_content'}]
-                'answer': '10'
+                    {'role': 'user', 'content': 'user_content'}],
+                'answer': '10',
+                'domain': 'code'
                }
         pkl: [
-                {'prompt': xxx, 'answer': xxx},
-                {'prompt': xxx, 'answer': xxx},
+                {'prompt': xxx, 'answer': xxx, 'domain': 'math'},
+                {'prompt': xxx, 'answer': xxx, 'domain': 'code'},
              ]
         """
     def __init__(self, file_path):
@@ -416,6 +419,7 @@ class RLDataset(Dataset):
 
         prompt_raw = record['prompt']
         answer_raw = record.get('answer', None)
+        domain_raw = record.get('domain', None)
 
         if self.plain_text:
             question = TrainerTools().tokenizer.apply_chat_template(prompt_raw)
@@ -463,7 +467,10 @@ class RLDataset(Dataset):
         else:
             answer_tensor = None
 
-        return {
+        item_dict = {
             'prompt': prompt_tensor,
             'answer': answer_tensor
         }
+        if domain_raw is not None and domain_raw != '':
+            item_dict['domain'] = str(domain_raw)
+        return item_dict

@@ -1,68 +1,68 @@
-# 🚀 LLM 全流程分布式训练与强化学习框架
+# LLM 全流程分布式训练与强化学习框架
 
-一个基于 PyTorch 与 DeepSpeed 构建的高性能、通用大语言模型（LLM）训练框架。支持从**预训练（Pretrain）**、**监督微调（SFT）**、**直接偏好优化（DPO/ORPO/SimPO）** 到 **强化学习（PPO & GRPO全系列算子与多轮Agent交互）** 的完整生命周期。
+一个基于 PyTorch 与 DeepSpeed 构建的高性能、通用大语言模型（LLM）训练框架。支持从**预训练（Pretrain）**、**监督微调（SFT）**、**直接偏好优化（DPO/ORPO/SimPO）**、**强化学习（PPO & GRPO全系列算子与多轮Agent交互）** 到 **多教师在线策略蒸馏（MOPD / Hybrid MOPD + RL）** 的完整生命周期。
 
 ---
 
-## 📋 目录
+## 目录
 1. [项目特性](#-项目特性)
 2. [项目结构](#-项目结构)
 3. [环境准备与环境变量配置](#-环境准备与环境变量配置)
 4. [数据格式与 Tokenizer 规范](#-数据格式与-tokenizer-规范)
 5. [优化器与调度器 (Muon / AdamW / Lion 混合优化)](#-优化器与调度器-muon--adamw--lion-混合优化)
-  - [1. Muon 优化器与智能混合参数分组](#1-muon-优化器与智能混合参数分组)
-  - [2. 多学习率协同调度 (Multi-Group LR Scaling)](#2-多学习率协同调度-multi-group-lr-scaling)
-  - [3. DeepSpeed ZeRO-3 / Offload 与 Muon 深度协同](#3-deepspeed-zero-3--offload-与-muon-深度协同)
+    * [1. Muon 优化器与智能混合参数分组](#1-muon-优化器与智能混合参数分组)
+    * [2. 多学习率协同调度 (Multi-Group LR Scaling)](#2-多学习率协同调度-multi-group-lr-scaling)
+    * [3. DeepSpeed ZeRO-3 / Offload 与 Muon 深度协同](#3-deepspeed-zero-3--offload-与-muon-深度协同)
 6. [多硬件与分布式训练配置](#-多硬件与分布式训练配置)
-  - [硬件支持 (CUDA/NPU/MLU/MPS)](#硬件支持)
-  - [DeepSpeed ZeRO-2 / ZeRO-3 & Offload 配置](#deepspeed-zero-2--zero-3--offload-配置)
+    * [硬件支持 (CUDA/NPU/MLU/MPS)](#硬件支持)
+    * [DeepSpeed ZeRO-2 / ZeRO-3 & Offload 配置](#deepspeed-zero-2--zero-3--offload-配置)
 7. [核心训练模块指南](#-核心训练模块指南)
-  - [1. 预训练 (Pretrain Trainer & 分块交叉熵)](#1-预训练-pretrain-trainer)
-  - [2. 监督微调 (SFT Trainer - ATF 与分块损失)](#2-监督微调-sft-trainer)
-  - [3. 偏好对齐 (DPO / ORPO / SimPO Trainer)](#3-偏好对齐-dpo--orpo--simpo-trainer)
-  - [4. 近端策略优化 (PPO Trainer & 价值裁剪 & 奖励折叠)](#4-近端策略优化-ppo-trainer)
-  - [5. 组相对策略优化 (GRPO Trainer & 前沿变体与信用分配)](#5-组相对策略优化-grpo-trainer--前沿变体)
+    * [1. 预训练 (Pretrain Trainer & 分块交叉熵)](#1-预训练-pretrain-trainer)
+    * [2. 监督微调 (SFT Trainer - ATF 与分块损失)](#2-监督微调-sft-trainer)
+    * [3. 偏好对齐 (DPO / ORPO / SimPO Trainer)](#3-偏好对齐-dpo--orpo--simpo-trainer)
+    * [4. 近端策略优化 (PPO Trainer & 价值裁剪 & 奖励折叠)](#4-近端策略优化-ppo-trainer)
+    * [5. 组相对策略优化 (GRPO Trainer & 前沿变体与信用分配)](#5-组相对策略优化-grpo-trainer--前沿变体)
 8. [自定义生成服务 (Generation Services & 多轮Agent交互)](#-自定义生成服务-generation-services)
 9. [实用工具 (Tools & Utilities)](#-实用工具-tools--utilities)
 10. [附录：全量参数配置详解](#-附录)
 
 ---
 
-## 🔥 项目特性
+## 项目特性
 
-- **全流程算法支持**：覆盖 Pretrain、SFT、DPO/ORPO/SimPO、PPO (Actor-Critic 双模型) 以及 DeepSeek-R1 核心的 GRPO 及其衍生算子（BNPO, Dr-GRPO, CISPO, DAPO, LUSPO, SAPO, VESPO）。
-- **新一代正交动量优化器 (Muon Optimizer) 与混合优化支持**：
+* **全流程算法支持**：覆盖 Pretrain、SFT、DPO/ORPO/SimPO、PPO (Actor-Critic 双模型) 以及 DeepSeek-R1 核心的 GRPO 及其衍生算子（BNPO, Dr-GRPO, CISPO, DAPO, LUSPO, SAPO, VESPO）。
+* **新一代正交动量优化器 (Muon Optimizer) 与混合优化支持**：
   - **极分解正交更新**：原生实现 5 阶 Newton-Schulz 迭代（`MuonOptim`），支持 `torch.compile` 编译加速，显著提升大模型预训练与强化学习阶段的收敛速度与稳定性。
   - **智能混合参数分组 (Muon + AdamW)**：框架自动分离 2D 线性层矩阵（分配给 Muon 进行正交动量更新）与 1D 向量、Embedding、LM Head、LayerNorm/RMSNorm 及 Bias（分配给 AdamW/Lion），完全无需繁琐的手动配置。
   - **多学习率协同调度 (Multi-Group LR Scaling)**：内置比例学习率调度机制，Muon（如 `0.02`）与 AdamW（如 `1e-3`）即使基准学习率相差数十倍，其在 Warmup 和余弦退火阶段仍能保持严格按比例同步缩放。
   - **DeepSpeed ZeRO-1/2/3 深度适配**：无缝对接 DeepSpeed `MuonWithAuxAdam`，针对 ZeRO-3 与 CPU Offload 自动规避 `reduce_scatter` 限制，支持 `save_muon_momentum_buffer_in_memory`（常驻内存避免 NVMe 频繁换入换出）及 `zero_allow_untested_optimizer`。
   - **RL 全阶段支持**：PPO (Actor/Critic 独立或联合配置) 与 GRPO 均可一键开启 `optim_type='muon'`。
-- **Active Token Filtering (ATF) & Chunked Cross Entropy (CCE)**：
+* **Active Token Filtering (ATF) & Chunked Cross Entropy (CCE)**：
   - **动态 Token 筛选**：在 SFT/Pretrain 阶段自动过滤 `-100` 掩码（Prompt/Padding），仅将有效 Token 送入投影层，砍掉 $70\% \sim 90\%$ 的无用 GEMM 计算。
   - **分块交叉熵 + 梯度检查点**：支持 `chunked_cross_entropy_size`，在前向阶段完全避免具象化超大 $[B, S, V]$ 的 Logits 显存。
-  - **ZeRO-3 原生安全**：内置 `maybe_gather_lm_head_ctx` 与 Zero-Token 假节点穿透，跨卡 All-Reduce 规约最大 Chunk 数量，彻底杜绝通信悬挂与死锁。
-- **分块强化学习与自回归生成 (Chunked Generation & Log-probs)**：
+  - **ZeRO-3 原生安全**：将 `ChunkedLMLoss` / `ChunkedLogProb` 封装为正式子模块并结合 `deepspeed.zero.register_external_parameter` 与零有效 Token 梯度连通保护，确保 `AccumulateGrad` 与梯度归约完成后再释放分片，彻底杜绝通信悬挂与死锁。
+* **分块强化学习与自回归生成 (Chunked Generation & Log-probs)**：
   - **自回归生成分块 (`chunked_generate_size`)**：在 Rollout 采样阶段按 Chunk 执行 `batch_generate`，防止大 Batch/长文本并发 KV Cache 导致显存溢出（OOM）。
   - **评估前向分块 (`chunked_log_probs_size`)**：在 Policy 与 Reference 模型的 Log-probs 及 Value 评估阶段按 Chunk 分批推理，配合 Active Token Filtering 消除超长序列下的显存尖峰。
-- **多轮强化学习与 Agent 交互支持 (Multi-Turn Agent RL)**：
-  - **解耦环境服务 (`MultiTurnRLGenerationService`)**：原生支持多轮代码执行、工具调用与数学推导；内置多线程并发交互与环境超时保护（`env_timeout`、`max_workers`）。
+* **多轮强化学习与 Agent 交互支持 (Multi-Turn Agent RL)**：
+  - **解耦环境服务 (`MultiTurnRLGenerationService`)**：原生支持多轮代码执行、工具调用与数学推导；内置多线程并发交互、环境超时保护（`env_timeout`、`max_workers`）与多卡并行桶式权重同步（`dist.broadcast`），彻底解决 ZeRO-3 多轮长序列显存复合爆炸问题。
   - **Action-level 时序信用分配与奖励折叠 (Reward Folding)**：内置 `fold_rewards_to_preceding_action` 算子，自动将环境反馈（Observation）或 Padding 上的奖励折叠至紧邻的前序 Action 尾部；支持多轮 1D 轨迹奖励沿轮次反向折现传递（Reward-to-Go）以及 2D PRM 过程奖励因果累积。
-- **前沿 GRPO 变体算法库**：
+* **前沿 GRPO 变体算法库**：
   - 支持 **8 种主流及前沿 Loss 算子**：`grpo`、`bnpo`、`dr_grpo`、`cispo`、`dapo`、`luspo`、`sapo`、`vespo`。
   - 支持 **Token 级与 Sequence 级重要性采样**（Token 级默认推荐截断 `0.2`，Sequence 级推荐小截断如 `3e-4`）。
   - 支持 **全局 Token 级损失归一化**（`token_level_loss_norm='global'`），消除 Micro-batch 样本长度不均引起的梯度偏差。
   - 针对 **Dr. GRPO** 原生支持固定常数长度归一化（`dr_grpo_max_completion_len`）与无方差缩放机制（`scale_rewards=False`）。
-- **ValueModel 显存优化与独立 Critic 架构**：
+* **ValueModel 显存优化与独立 Critic 架构**：
   - PPO ValueModel 自动冻结底座 `lm_head`（非 tied 模式下），节省数十 GB 冗余优化器状态显存。
   - 支持 Critic 独立更新裁剪阈值（`value_clip_eps`）与独立优化器调度（`CompositeLRScheduler`）。
   - 支持全流程 EOS 缺失惩罚（`missing_eos_penalty`），防止模型刷长度作弊。
-- **异构硬件支持**：原生适配 **NVIDIA CUDA (NCCL)**、**华为昇腾 NPU (HCCL)**、**寒武纪 MLU (CNCL)**、**Apple Silicon (MPS)** 及 **CPU/Gloo**。
-- **DeepSpeed 深度集成**：灵活配置 ZeRO-1/2/3、ZeRO-Offload (CPU/NVMe)、ZeRO++ 梯度/权重量化及激活检查点（Activation Checkpointing）。
-- **高效数据载入**：支持 `.npy` (内存映射 mmap)、`.jsonl` 和 `.pkl` 格式，大体量数据集零内存暴涨加载。
+* **异构硬件支持**：原生适配 **NVIDIA CUDA (NCCL)**、**华为昇腾 NPU (HCCL)**、**寒武纪 MLU (CNCL)**、**Apple Silicon (MPS)** 及 **CPU/Gloo**。
+* **DeepSpeed 深度集成**：灵活配置 ZeRO-1/2/3、ZeRO-Offload (CPU/NVMe)、ZeRO++ 梯度/权重量化及激活检查点（Activation Checkpointing）。
+* **高效数据载入**：支持 `.npy` (内存映射 mmap)、`.jsonl` 和 `.pkl` 格式，大体量数据集零内存暴涨加载。
 
 ---
 
-## 📁 项目结构
+## 项目结构
 
 ```text
 ├── __init__.py             # 统一导出入口
@@ -70,17 +70,20 @@
 ├── trainer.py              # 预训练 Trainer (支持 ChunkedLMLoss 分块交叉熵)
 ├── sft_trainer.py          # 监督微调 SFT Trainer (支持 Active Token Filtering)
 ├── dpo_trainer.py          # 偏好对齐 DPO Trainer (支持 DPO, ORPO, SimPO)
+├── base_rl_trainer.py      # RL/MOPD 公共基类 (Rollout 采样、掩码与 EOS 处理、分块 LogProbs 计算、训练主循环)
 ├── ppo_trainer.py          # 强化学习 PPO Trainer (支持 Value Model, GAE, 生成与评估分块, 独立价值裁剪, 奖励折叠)
+├── ppo_value_warmup_trainer.py # PPO Critic 价值模型预热 Trainer
 ├── grpo_trainer.py         # 强化学习 GRPO Trainer (支持组内归一化、全局Token归一化、生成与评估分块、8种变体Loss与多轮因果优势)
+├── mopd_trainer.py         # 多教师在线策略蒸馏 MOPD Trainer (支持多领域路由、DN-MOPD 归一化、异构教师、ZeRO-3 分块对齐与混合 RL)
 ├── muon.py                 # Muon 优化器实现 (Newton-Schulz 正交迭代, MuonWithAdamW 及 DeepSpeed 集成)
 ├── train_configs.py        # 全局配置类 dataclasses (Optim, DsConfig, GenerateConfig, Protocols)
 ├── parallel.py             # 分布式并行抽象层 (DsParallel, NoneParallel, 多后端适配)
 ├── generation_service.py   # 生成服务 (SyncCentral, Parallel, MultiTurnRL 多轮环境交互)
 ├── generate_utils.py       # 自回归生成底层算子 (KV Cache, 核采样, 惩罚项, Prefix Cache)
-├── loss.py                 # Loss 算子库 (ChunkedLMLoss, LMLoss, DPO, PPO, GRPO全系列变体)
+├── loss.py                 # Loss 算子库 (ChunkedLMLoss, ChunkedLogProb, LMLoss, DPO, PPO, GRPO全系列变体, MOPDLoss)
 ├── dataset.py              # Dataset 实现类 (Pretrain, SFT, DPO, RL)
 ├── tokenizer.py            # NanoTokenizer 封装与 Chat Template 应用
-├── partition_utils.py      # ZeRO-3 权重 Gather、maybe_gather_lm_head_ctx、Unwrap 与跨 Rank 同步
+├── partition_utils.py      # ZeRO-3 权重 Gather、Fused Head 外部参数注册、Unwrap 与跨 Rank 同步
 ├── checkpoint.py           # Checkpoint / Steps 序列化与恢复
 ├── ds_checkpoint.py        # DeepSpeed Checkpoint 管理
 ├── scheduler.py            # Warmup Cosine LR 调度器 (支持多参数组比例缩放) 及复合调度器
@@ -91,7 +94,7 @@
 
 ---
 
-## 🛠 环境准备与环境变量配置
+## 环境准备与环境变量配置
 
 本框架通过系统环境变量快速切换硬件后端与训练模式：
 
@@ -115,7 +118,7 @@ export CHECKPOINT_DIR="./output_ckpts"
 
 ---
 
-## 📄 数据格式与 Tokenizer 规范
+## 数据格式与 Tokenizer 规范
 
 ### 1. Tokenizer 与 Chat Template
 `Tokenizer` 基于 `NanoTokenizer` 封装，约定了专用的 Special Tokens 与对话模版格式：
@@ -149,18 +152,19 @@ export CHECKPOINT_DIR="./output_ckpts"
     "rejected": [{"role": "user", "content": "..."}, {"role": "assistant", "content": "差的回答"}]
   }
   ```
-- **RL (PPO/GRPO) 数据格式** (`.jsonl`)：
+- **RL / MOPD (PPO/GRPO/MOPD) 数据格式** (`.jsonl`)：
   ```json
   {
     "prompt": [{"role": "user", "content": "求解方程 x^2 = 4"}],
-    "answer": "x = 2 或 x = -2"
+    "answer": "x = 2 或 x = -2",
+    "domain": "math"
   }
   ```
-  *(注：`RLDataset` 在解析时若发现 Prompt 尾部未包含 `<assistant>` 引导符，会自动补齐 `<assistant>`。)*
+  *(注：`domain` 为可选字段，用于 MOPD 多教师领域路由；`RLDataset` 在解析时若发现 Prompt 尾部未包含 `<assistant>` 引导符，会自动补齐 `<assistant>`。)*
 
 ---
 
-## ⚡ 优化器与调度器 (Muon / AdamW / Lion 混合优化)
+## 优化器与调度器 (Muon / AdamW / Lion 混合优化)
 
 框架支持 **AdamW**、**Lion** 以及前沿的 **Muon** 优化器，并提供了参数自动路由与跨组比例退火调度机制。
 
@@ -196,7 +200,7 @@ optim_config = OptimConfig(
 
 ---
 
-## 🚀 多硬件与分布式训练配置
+## 多硬件与分布式训练配置
 
 ### 硬件支持
 框架自动根据设备类型选择最优后端：
@@ -235,7 +239,7 @@ ds_config = DsConfig(
 
 ---
 
-## 🔍 核心训练模块指南
+## 核心训练模块指南
 
 所有 Trainer 均继承自 `BaseTrainer`，内置断点续训 (Resume)、混合精度 (AMP)、Muon/AdamW 优化器智能配置、自动学习率调度、日志记录与定时 Evaluation 评估。
 
@@ -252,7 +256,6 @@ from train_configs import TrainConfig, PretrainConfig, OptimConfig
 train_config = TrainConfig(
     n_epochs=1,
     batch_size=8,
-    dataset_block_size=4096,
     file_dataset=["path/to/data1.npy", "path/to/data2.npy"],
     model_config=your_model_config,
     optim_config=OptimConfig(
@@ -261,6 +264,7 @@ train_config = TrainConfig(
         muon_lr=0.02
     ),
     pretrain_config=PretrainConfig(
+        dataset_block_size=4096,
         gradient_accumulation_steps=4,
         chunked_cross_entropy_size=1024 # 开启分块计算 (建议 512 ~ 2048)
     ),
@@ -290,11 +294,11 @@ from train_configs import TrainConfig, SFTConfig, OptimConfig
 train_config = TrainConfig(
     n_epochs=3,
     batch_size=4,
-    dataset_block_size=2048,
     file_dataset=["path/to/sft_data.jsonl"],
     model_config=llm_model_config,
     optim_config=OptimConfig(initial_lr=2e-5, optim_type='adam'),
     sft_config=SFTConfig(
+        dataset_block_size=2048,
         mask_prompt=True,                 # 开启 Prompt 掩码
         gradient_accumulation_steps=2,
         chunked_cross_entropy_size=512    # 开启 Active Token Filtering 与分块 CE
@@ -411,6 +415,31 @@ trainer = PPOTrainer(
 trainer.train()
 ```
 
+#### PPO Value 模型独立预热 (`PPOValueWarmupTrainer`)
+
+若缺乏现成的预训练 Reward/Value 权重，直接启动 PPO 会由于 Critic 初始随机估计导致 Advantage 剧烈失真。推荐在 PPO 前使用轻量高效的 `PPOValueWarmupTrainer` 独立预热 Critic（Policy 模型仅作推理采样，无反向梯度图与优化器开销，显存与算力大幅节约）：
+
+```python
+from llm_trainer import PPOValueWarmupTrainer, PPOTrainer
+
+# 阶段 1: 独立预热 Value 模型（自动通过 save_checkpoint 保存）
+warmup_trainer = PPOValueWarmupTrainer(
+    train_config=train_config,
+    reward_func=reward_function,
+    max_warmup_steps=100                                             # 达到指定步数自动停止预热
+)
+warmup_trainer.train()
+
+# 阶段 2: 接入标准 PPO 联合对齐微调（指定转换后的 Value 权重路径）
+train_config.ppo_config.value_model_weights_path = "./checkpoints/value_model.pt"
+ppo_trainer = PPOTrainer(
+    train_config=train_config,
+    reward_func=reward_function,
+    eval_prompts=["求解方程：2x + 5 = 11"]
+)
+ppo_trainer.train()
+```
+
 ---
 
 ### 5. 组相对策略优化 (GRPO Trainer & 前沿变体)
@@ -477,11 +506,65 @@ trainer = GRPOTrainer(
 trainer.train()
 ```
 
+
 ---
 
-## 🤖 自定义生成服务 (Generation Services)
+### 6. 多教师在线策略蒸馏 (MOPD Trainer)
 
-在 RL (PPO/GRPO) 阶段，如果采用 DeepSpeed ZeRO-3 参数切分，在前向采样生成时频繁 Gather 权重可能带来开销。框架提供了多种专门解耦的生成服务类（通过 `generation_service` 参数传入 Trainer）：
+MOPD（Multi-Teacher On-Policy Distillation）结合了在线 RL 采样无分布偏移与教师逐 Token 稠密监督的高效性：学生模型在线生成 Rollout，再按样本 `domain`（或自定义 `teacher_router`）路由至对应领域专家教师计算逐 Token 对数概率，最终把多个垂直领域专家能力融合进同一通用学生模型。
+
+- **多教师路由与异构架构**：支持为每个领域配置独立 `TeacherConfig`（支持异构 `model_config` 与独立 `weight` / `temperature`）；本地多教师在非 ZeRO-3 下支持 `offload_teachers_to_cpu=True` 按领域逐个换入计算；超大教师模型也可通过 `teacher_log_prob_service` 接入远程 vLLM/SGLang 打分服务。
+- **三种蒸馏目标**：`reverse_kl`（默认，Token 级蒸馏优势 + PPO/GRPO 截断替代目标）、`k3_kl`（非负 Schulman K3 散度 + $C^1$ 平滑上界保护）与 `forward_kl`（截断重要性加权前向 KL）。
+- **DN-MOPD 领域独立归一化**：设置 `normalize_advantages='domain'` 可跨卡按领域独立标准化优势，避免高方差领域梯度淹没其他领域。
+- **可选混合 RL（Hybrid MOPD + RL）**：传入 `reward_func` 并设置 `rl_reward_coef > 0` 时，自动将逐 Token 蒸馏优势与 1D/2D RL 奖励优势结合，兼顾早期快速对齐与后期突破教师上限。
+
+```python
+from llm_trainer import MOPDTrainer
+from llm_trainer.train_configs import (
+    TrainConfig, MOPDConfig, TeacherConfig, GenerateConfig, OptimConfig
+)
+
+train_config.optim_config = OptimConfig(
+    optim_type='muon',
+    initial_lr=5e-4,
+    muon_lr=0.01
+)
+
+train_config.mopd_config = MOPDConfig(
+    mopd_epochs=1,
+    mopd_batch_size=2,
+    group_size=1,                          # 纯在线蒸馏可设为 1；开启多样本或混合 RL 时可设为 > 1
+    gradient_accumulation_steps=2,
+    chunked_log_probs_size=256,            # 学生与本地教师统一启用分块 LogProbs，避免物化 [B, S, V]
+    rollout_eval_batch_size=2,             # 评估前向按 Batch 分块，降低显存峰值
+    distill_loss_type='reverse_kl',        # 支持 'reverse_kl', 'k3_kl', 'forward_kl'
+    normalize_advantages='domain',         # DN-MOPD：按领域独立跨卡归一化
+    advantage_clip=10.0,
+    offload_teachers_to_cpu=True,          # 非 ZeRO-3 下逐个教师换入设备计算（ZeRO-3 下自动忽略）
+    default_teacher='math',
+    teachers={
+        'math': TeacherConfig(weights_path='path/to/math_teacher', weight=1.0),
+        'code': TeacherConfig(weights_path='path/to/code_teacher', model_config=code_teacher_cfg, weight=1.0),
+    },
+    generate_config=GenerateConfig(
+        max_new_tokens=1024,
+        temperature=1.0,
+        top_p=1.0,                         # OPD/RL 建议保持 1.0 保证采样与求值无偏
+        chunked_generate_size=4
+    )
+)
+
+trainer = MOPDTrainer(
+    train_config=train_config,
+    eval_prompts=["求解方程：x^2 - 5x + 6 = 0"]
+)
+trainer.train()
+```
+---
+
+## 自定义生成服务 (Generation Services)
+
+在 RL / MOPD (PPO/GRPO/MOPD) 阶段，如果采用 DeepSpeed ZeRO-3 参数切分，在前向采样生成时频繁 Gather 权重可能带来开销。框架提供了多种专门解耦的生成服务类（通过 `generation_service` 参数传入 Trainer）：
 
 ### 1. `SyncCentralGenerationService`
 由 Rank 0 保持一份非切分的评估/采样模型，汇总所有 Rank 的 Prompts 并统一集中生成（支持 `chunked_generate_size` 分块），再将结果 Broadcast 回各个 Rank。
@@ -490,8 +573,12 @@ trainer.train()
 多卡并行生成服务。使用自定义的桶式 `dist.broadcast` 高效同步模型最新权重到各卡独立生成设备，各卡本地按 `chunked_generate_size` 分块生成，避免 pickle 序列化开销。
 
 ### 3. `MultiTurnRLGenerationService` (多轮环境交互 / Agent RL)
-专门用于大模型代码执行、公式推理、工具调用的多轮强化学习交互服务。原生支持动态 Padding 对齐、分块生成、多线程并发交互及超时保护（`env_timeout`）。
+专门用于大模型代码执行、公式推理、工具调用的多轮强化学习交互服务。统一支持原生 **In-Place 原地解包** 与 **Parallel 分布式并行** 双模式：
+* **原生多轮 Agent 状态机**：多线程并发环境步进、超时熔断（`env_timeout`）、动态 Padding 与精准 `generation_masks` 梯度隔离。
+* **Parallel 模式彻底根治 ZeRO-3 显存复合爆炸**：只需传入 `model_config` 即可激活 Parallel 模式，每卡持有独立推理模型副本（`self.gen_model`），支持通过 `generation_device_mapping` 将生成显存卸载到独立卡，规避 ZeRO-3 `GatheredParameters` 叠加多轮长序列 KV Cache 引发的 OOM。
+* **128MB 桶式广播极速同步**：通过底层的 `dist.broadcast` 高速同步最新训练权重，无 Python 序列化开销。
 
+#### 示例 A：简单单卡 / In-Place 模式（无需传入 `model_config`）
 ```python
 from generation_service import MultiTurnRLGenerationService
 
@@ -500,7 +587,7 @@ def environment_step(sample_idx, prompt_ids, history_tokens, generated_text: str
     # 提取代码并运行 Python 解释器
     code = extract_code(generated_text)
     success, output_or_error = python_interpreter.run(code)
-    return success, output_or_error # (is_done, feedback)
+    return success, output_or_error  # (is_done, feedback)
 
 def format_feedback(feedback_str: str) -> str:
     return f"\n<user>系统提示: 代码执行结果为:\n{feedback_str}</s>\n<assistant>"
@@ -514,7 +601,6 @@ gen_service = MultiTurnRLGenerationService(
     max_workers=8                 # 并发线程数
 )
 
-# 传入 GRPOTrainer / PPOTrainer
 trainer = GRPOTrainer(
     train_config=train_config,
     reward_func=reward_function,
@@ -524,14 +610,30 @@ trainer = GRPOTrainer(
 trainer.train()
 ```
 
+#### 示例 B：多卡并行 / Parallel 模式（传入 `model_config`，彻底隔离生成与训练显存）
+```python
+from generation_service import MultiTurnRLGenerationService
+
+gen_service = MultiTurnRLGenerationService(
+    model_config=model_config,                                            # 传入配置即激活 Parallel 模式
+    generation_device_mapping={'cuda:0': 'cuda:0', 'cuda:1': 'cuda:1'},  # 可选，支持跨卡显存卸载
+    env_step=environment_step,
+    format_feedback=format_feedback,
+    max_turns=3,
+    max_consecutive_errors=2,
+    env_timeout=30.0,
+    max_workers=8
+)
+```
+
 ---
 
-## 🛠 实用工具 (Tools & Utilities)
+## 实用工具 (Tools & Utilities)
 
 `tools.py` 与 `utils.py` 包含了各种全流程开发所需的便捷辅助函数：
 
 ### 1. 自动计算学习率调度器总步数
-精确考虑训练阶段（SFT/DPO/PPO/GRPO）、数据量、Batch Size、卡数、多文件独立 `drop_last=True` 截断与 Warmup 比例，精准算得 `warmup_iters` 与 `cosine_annealing_batches`：
+精确考虑训练阶段（SFT/DPO/PPO/GRPO/MOPD）、数据量、Batch Size、卡数、多文件独立 `drop_last=True` 截断与 Warmup 比例，精准算得 `warmup_iters` 与 `cosine_annealing_batches`：
 
 ```python
 from tools import compute_lr_scheduler_steps, estimate_data_size
@@ -599,7 +701,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 
 ---
 
-# 📖 附录
+# 附录
 
 ## 1. 全局训练主配置 (`TrainConfig`)
 
@@ -607,10 +709,9 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 | :--- | :--- | :--- | :--- |
 | `n_epochs` | `int` | **必填** | 全局数据集需要训练的总 Epoch 轮数。 |
 | `batch_size` | `int` | **必填** | Micro-batch Size（每张 GPU 每次 Data Loader 取出的样本条数）。 |
-| `model_config` | `ModelConfig` | **必填** | 底层模型的架构配置定义。 |
+| `model_config` | `ModelConfig` | **必填** | 底层模型的架构配置定义（LLM 元配置）。 |
 | `init_weights_path` | `Optional[str]` | `None` | 主干模型的初始化权重路径（本地目录或单文件）。 |
 | `file_dataset` | `FileDataset` | **必填** | 训练数据集文件列表或 Dataset 接口实例。 |
-| `dataset_block_size` | `int` | **必填** | 序列截断/打包的最大 Token 长度。 |
 | `data_loader_config` | `DataLoaderConfig` | `DataLoaderConfig()` | PyTorch DataLoader 的加载配置（如 worker 进程数、shuffle 等）。 |
 | `optim_config` | `OptimConfig` | `OptimConfig()` | 优化器（Adam/Lion/Muon）与学习率调度器参数。 |
 | `ds_config` | `DsConfig` | `DsConfig()` | DeepSpeed 分布式引擎配置（含 ZeRO、精度与检查点）。 |
@@ -623,6 +724,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 | `dpo_config` | `Optional[DPOConfig]` | `None` | 使用 `DPOTrainer` 进行直接偏好对齐时的特定配置。 |
 | `ppo_config` | `Optional[PPOConfig]` | `None` | 使用 `PPOTrainer` 进行 PPO 强化学习时的特定配置。 |
 | `grpo_config` | `Optional[GRPOConfig]` | `None` | 使用 `GRPOTrainer` 进行 GRPO 强化学习时的特定配置。 |
+| `mopd_config` | `Optional[MOPDConfig]` | `None` | 使用 `MOPDTrainer` 进行多教师在线策略蒸馏时的特定配置。 |
 
 ---
 
@@ -661,7 +763,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 
 | 参数名 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `max_new_tokens` | `int` | `512` | 自回归生成的序列最大生成长度。 |
+| `max_new_tokens` | `int` | `512` | 自回归生成的最大新 token 数量（不含 Prompt）。 |
 | `chunked_generate_size` | `Optional[int]` | `None` | 自回归生成阶段 (`batch_generate`) 的 Batch 分块大小，防止并发 KV Cache 过大导致显存 OOM。 |
 | `temperature` | `float` | `1.0` | 采样温度；值越大越随机，值为 `0` 或接近 `0` 时退化为贪婪搜索。 |
 | `top_p` | `float` | `0.95` | Nucleus 采样概率阈值；仅保留累积概率达 `top_p` 的候选词（强化学习 PPO/GRPO 中推荐设为 `1.0` 保证采样与求值无偏）。 |
@@ -679,6 +781,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 
 | 参数名 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `dataset_block_size` | `int` | **必填** | 序列截断/打包的最大 Token 长度。 |
 | `gradient_accumulation_steps` | `int` | `1` | 梯度累积步数，用于模拟更大 Global Batch Size。 |
 | `chunked_cross_entropy_size` | `Optional[int]` | `None` | 分块交叉熵大小（如 `512` / `1024` / `2048`）。开启后自动跳过全量 Logits 前向计算，按 Chunk 计算 CE 损失以显著降低显存。 |
 
@@ -686,6 +789,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 
 | 参数名 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `dataset_block_size` | `int` | **必填** | 序列截断/打包的最大 Token 长度。 |
 | `mask_prompt` | `bool` | `True` | 是否使用 `-100` Mask 屏蔽输入中的 Prompt，仅对回答部分计算 Loss。 |
 | `gradient_accumulation_steps` | `int` | `1` | 梯度累积步数。 |
 | `chunked_cross_entropy_size` | `Optional[int]` | `None` | 分块交叉熵大小。开启后自动启用 **Active Token Filtering (ATF)** 动态剔除 Prompt/Padding Token，并在 ZeRO-3 环境下安全分块计算损失。 |
@@ -694,6 +798,7 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 
 | 参数名 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
+| `dataset_block_size` | `int` | **必填** | 偏好样本序列截断/打包的最大 Token 长度。 |
 | `ref_model_weights_path` | `Optional[str]` | `None` | 参考模型（Reference Model）的初始化权重路径。 |
 | `mask_prompt` | `bool` | `True` | 是否屏蔽 Prompt 部分的 Loss。 |
 | `gradient_accumulation_steps` | `int` | `1` | 梯度累积步数。 |
@@ -753,10 +858,55 @@ clean_2d_rewards = fold_rewards_to_preceding_action(
 | `sapo_temperature_neg` | `float` | `1.0` | SAPO/VESPO 算法针对负优势样本的调节温度。 |
 | `vespo_k_pos` | `float` | `2.0` | VESPO 算法特定 Gamma 权重超参数。 |
 | `vespo_lambda_pos` | `float` | `3.0` | VESPO 算法特定 Gamma 权重超参数。 |
-| `vespo_k_neg` | `float` | `2.0` | VESPO 算法特定 Gamma 权重超参数。 |
-| `vespo_lambda_neg` | `float` | `3.0` | VESPO 算法特定 Gamma 权重超参数。 |
+| `vespo_k_neg` | `float` | `3.0` | VESPO 算法特定 Gamma 权重超参数。 |
+| `vespo_lambda_neg` | `float` | `2.0` | VESPO 算法特定 Gamma 权重超参数。 |
 | `generate_config` | `GenerateConfig` | `GenerateConfig(top_p=1.0)` | GRPO 组采样生成数据时的自回归解码参数（默认 `top_p=1.0` 保证采样与求值无偏）。 |
 
+
+### 3.6 多教师在线策略蒸馏配置 (`MOPDConfig` & `TeacherConfig`)
+
+#### A. 单个领域教师配置 (`TeacherConfig`)
+
+| 参数名 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `weights_path` | `Optional[str]` | `None` | 本地冻结教师权重路径（目录或单文件）；使用外部 `teacher_log_prob_service` 时可为 `None`。 |
+| `model_config` | `Optional[ModelConfig]` | `None` | 教师模型架构配置；为 `None` 时默认复用学生 `train_config.model_config`，支持异构尺寸。 |
+| `weight` | `float` | `1.0` | 该领域教师的蒸馏权重系数，用于调节多领域之间的梯度占比。 |
+| `temperature` | `Optional[float]` | `None` | 该教师计算 LogProbs 时的温度；为 `None` 时回退至 `MOPDConfig.teacher_temperature` 或 `generate_config.temperature`。 |
+
+#### B. MOPD 训练配置 (`MOPDConfig`)
+
+| 参数名 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `mopd_epochs` | `int` | `1` | 同一批 Rollout 数据的复用更新轮数。 |
+| `mopd_batch_size` | `int` | **必填** | 模型前向/反向的 Micro-batch 大小。 |
+| `group_size` | `int` | `1` | 每个 Prompt 并行生成的候选回答数；纯蒸馏可设为 `1`，开启多样本或混合 RL 时可设为 `> 1`。 |
+| `teachers` | `Dict[str, TeacherConfig]` | `{}` | 领域名到 `TeacherConfig` 的映射字典。 |
+| `default_teacher` | `Optional[str]` | `None` | 样本未标注 `domain` 或未命中 `teachers` 时的默认回退教师名；仅单个教师时自动回退至该教师。 |
+| `offload_teachers_to_cpu` | `bool` | `False` | 非 ZeRO-3 下是否将本地教师常驻 CPU 并按领域逐个换入设备评分，节省显存。 |
+| `ref_model_weights_path` | `Optional[str]` | `None` | 可选参考模型权重路径，仅在 `ref_kl_beta > 0` 时加载生效。 |
+| `gradient_accumulation_steps` | `int` | `1` | 梯度累积步数。 |
+| `chunked_log_probs_size` | `Optional[int]` | `None` | Token 序列维度（LM Head 投影）分块大小，同时作用于学生与本地教师。 |
+| `rollout_eval_batch_size` | `Optional[int]` | `None` | Rollout 评估阶段 Backbone 前向的样本 Batch 分块大小。 |
+| `distill_loss_type` | `str` | `'reverse_kl'` | 蒸馏损失类型：`'reverse_kl'`、`'k3_kl'` 或 `'forward_kl'`。 |
+| `distill_coef` | `float` | `1.0` | 蒸馏损失 / 蒸馏优势的全局权重系数。 |
+| `teacher_temperature` | `Optional[float]` | `None` | 教师全局默认温度；为 `None` 时与 `generate_config.temperature` 一致。 |
+| `distill_gamma` | `float` | `0.0` | 蒸馏优势因果时间折扣因子；`0.0` 为即时 Token 级优势，`(0, 1]` 沿序列反向累积折现。 |
+| `normalize_advantages` | `str` | `'none'` | 蒸馏优势归一化策略：`'none'`、`'batch'`（全局批标准化）或 `'domain'`（DN-MOPD 按领域独立标准化）。 |
+| `advantage_clip` | `Optional[float]` | `None` | Token 级蒸馏优势绝对值截断阈值。 |
+| `loss_clip_eps` | `float` | `0.2` | 重要性采样比率下限裁剪阈值 $\epsilon_{low}$（与 `loss_clip_eps_high` 同为 `0` 时关闭裁剪）。 |
+| `loss_clip_eps_high` | `Optional[float]` | `0.28` | 重要性采样比率上限裁剪阈值 $\epsilon_{high}$（为 `None` 时等于 `loss_clip_eps`）。 |
+| `loss_importance_sampling_level` | `str` | `'token'` | 重要性采样计算层级：`'token'` 或 `'sequence'`（GSPO-token 直通）。 |
+| `loss_agg_mode` | `str` | `'token_mean'` | 损失聚合模式：`'token_mean'` 或 `'seq_mean_token_mean'`。 |
+| `token_level_loss_norm` | `str` | `'global'` | `token_mean` 下的 Token 归一化策略：`'global'` 或 `'micro_batch'`。 |
+| `forward_kl_max_ratio` | `float` | `5.0` | `forward_kl` 重要性权重及 `k3_kl` $C^1$ 线性延拓斜率的最大上界。 |
+| `ref_kl_beta` | `float` | `0.0` | 对初始参考模型的额外 KL 正则惩罚系数（`0.0` 时不加载参考模型）。 |
+| `use_bias_correction_kl` | `bool` | `True` | 是否对 `k3_kl` 与 `ref_kl` 施加截断重要性采样偏置修正。 |
+| `rl_reward_coef` | `float` | `0.0` | 混合 RL 奖励优势权重系数；`> 0` 且传入 `reward_func` 时启用 Hybrid MOPD + RL。 |
+| `rl_gamma` | `float` | `1.0` | 混合 RL 模式下多轮 / 2D PRM 过程奖励的时间折扣因子。 |
+| `rl_scale_rewards` | `bool` | `True` | 混合 RL 模式下计算优势时是否除以标准差。 |
+| `missing_eos_penalty` | `Optional[float]` | `None` | 未生成 EOS 结束符的惩罚值（混合 RL 扣减奖励；纯 MOPD `reverse_kl` 扣减末位蒸馏优势）。 |
+| `generate_config` | `GenerateConfig` | `GenerateConfig(top_p=1.0)` | Rollout 采样解码策略。 |
 ---
 
 ## 4. DeepSpeed 分布式引擎配置
@@ -860,11 +1010,11 @@ class RewardFun(Protocol):
     ) -> Union[List[float], List[List[float]], torch.Tensor]:
         """
         支持返回：
-1. 1D 轨迹标量奖励 (List[float] 或 [N] Tensor): 结果导向。
-  - 单轮模式：框架自动赋给序列最后一个有效 Token。
-  - 多轮模式：框架精准注入到各样本最后一个有效 Action Token 上并沿轮次反向折现 (Reward-to-Go)。
-2. 2D 逐 Token / 分步稠密奖励 (List[List[float]] 或 [N, max_completion_len] Tensor): 过程监督打分。
-  - 框架自动通过 fold_rewards_to_preceding_action 将反馈噪声折叠至前序 Action 尾部。
+        1. 1D 轨迹标量奖励 (List[float] 或 [N] Tensor): 结果导向。
+           - 单轮模式：框架自动赋给序列最后一个有效 Token。
+           - 多轮模式：框架精准注入到各样本最后一个有效 Action Token 上并沿轮次反向折现 (Reward-to-Go)。
+        2. 2D 逐 Token / 分步稠密奖励 (List[List[float]] 或 [N, max_completion_len] Tensor): 过程监督打分。
+           - 框架自动通过 fold_rewards_to_preceding_action 将反馈噪声折叠至前序 Action 尾部。
         """
         ...
 ```
@@ -877,14 +1027,14 @@ class GenerationService(Protocol):
         model: torch.nn.Module,
         prompt_ids: torch.Tensor,
         generate_config: GenerateConfig,
-        task_type: str
+        task_type: str,
     ) -> Dict[str, Any]:
         """
         返回包含以下键的字典：
-- 'completions' (List[List[int]]): 包含完整交互轨迹的 Token ID 序列。
-- 'dones' (Optional[List[bool]]): 每个样本最终的环境终止状态标志。
-- 'generation_masks' (Optional[List[List[bool]]]): 精确标记哪些 Token 是模型生成的 (True) 以及哪些是环境反馈的 (False)。
-- 'feedbacks' (Optional[List[str]]): 环境最终返回的文本反馈列表。
+        - 'completions' (List[List[int]]): 包含完整交互轨迹的 Token ID 序列。
+        - 'dones' (Optional[List[bool]]): 每个样本最终的环境终止状态标志。
+        - 'generation_masks' (Optional[List[List[bool]]]): 精确标记哪些 Token 是模型生成的 (True) 以及哪些是环境反馈的 (False)。
+        - 'feedbacks' (Optional[List[str]]): 环境最终返回的文本反馈列表。
         """
         ...
 ```
@@ -909,5 +1059,37 @@ class EnvironmentStep(Protocol):
 class FeedbackFormatter(Protocol):
     def __call__(self, feedback: str) -> str:
         """将环境反馈信息包装格式化为符合模型的对话格式文本。"""
+        ...
+```
+
+### 5.4 外部教师打分服务接口 (`TeacherLogProbService`)
+```python
+class TeacherLogProbService(Protocol):
+    def __call__(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor],
+        completion_ids: torch.Tensor,
+        completion_mask: torch.Tensor,
+        teacher_names: List[str],
+        temperature: float
+    ) -> torch.Tensor:
+        """
+        外部教师 LogProbs 打分接口（适用于超大教师模型通过 vLLM/SGLang 远程部署）。
+        返回形状为 [N, comp_len] 的逐 Token 对数概率张量。
+        """
+        ...
+```
+
+### 5.5 自定义教师路由接口 (`TeacherRouter`)
+```python
+class TeacherRouter(Protocol):
+    def __call__(
+        self,
+        prompt_ids: torch.Tensor,
+        gt_answer_ids: Optional[torch.Tensor],
+        domain: Optional[str]
+    ) -> str:
+        """根据样本 Prompt / GT Answer / domain 动态返回目标教师名称。"""
         ...
 ```

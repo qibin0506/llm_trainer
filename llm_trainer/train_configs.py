@@ -505,7 +505,7 @@ class TeacherConfig:
         weights_path (`Optional[str]`): 本地冻结教师模型的权重路径（目录或单文件）。使用外部 teacher_log_prob_service 时可为 None。
         model_config (`Optional[ModelConfig]`): 教师模型架构配置。若为 None 则默认复用学生模型的 train_config.model_config；支持异构尺寸/架构（需共享同一 Tokenizer 词表）。
         weight (`float`): 该领域教师的蒸馏权重系数，默认 1.0，可用于调节多领域之间的梯度占比。
-        temperature (`Optional[float]`): 计算该教师 LogProbs 时的温度。若为 None 则回退至 MOPDConfig.teacher_temperature 或 rollout generate_config.temperature。
+        temperature (`Optional[float]`): 计算该本地教师 LogProbs 时的温度。若为 None 则回退至 MOPDConfig.teacher_temperature 或 rollout generate_config.temperature。使用外部 teacher_log_prob_service 时由全局 temperature 参数统一传递，该字段不生效。
     """
     weights_path: Optional[str] = None
     model_config: Optional[ModelConfig] = None
@@ -531,7 +531,7 @@ class MOPDConfig:
         mopd_epochs (`int`): 同一批 Rollout 数据的复用更新轮数。
         mopd_batch_size (`int`): 模型前向/反向的微批次大小。
         group_size (`int`): 对同一个 Prompt 并行生成的候选回答数量。纯 MOPD 可设为 1，开启多样本方差缩减或结合混合 RL 组归一化时可设为 > 1。
-        teachers (`Dict[str, TeacherConfig]`): 领域名到教师配置的映射字典（如 `{'math': TeacherConfig(...), 'code': TeacherConfig(...)}`）。使用外部 `teacher_log_prob_service` 时可留空或仅用于配置各领域权重与温度。
+        teachers (`Dict[str, TeacherConfig]`): 领域名到教师配置的映射字典（如 `{'math': TeacherConfig(...), 'code': TeacherConfig(...)}`）。使用外部 `teacher_log_prob_service` 时可留空或仅用于配置各领域权重 `weight`（温度由外部服务按全局 `temperature` 或服务端自行管理）。
         default_teacher (`Optional[str]`): 当样本未标注 `domain` 或标注的领域不在 `teachers` 中时的默认回退教师名。若为 None 且 `teachers` 仅含单个教师，则自动回退到该唯一教师。
         offload_teachers_to_cpu (`bool`): 非 ZeRO-3 模式下，是否将本地教师模型常驻 CPU 并在 Rollout 评分阶段按领域逐个换入设备计算，大幅节省多教师显存占用。
         ref_model_weights_path (`Optional[str]`): 可选参考模型权重路径，仅在 `ref_kl_beta > 0` 时生效，用于额外锚定初始学生策略。

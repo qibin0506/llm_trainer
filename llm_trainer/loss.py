@@ -1312,6 +1312,7 @@ class MOPDLoss(nn.Module):
 
         with torch.no_grad():
             mask_denom = completion_mask.sum().clamp(min=1.0)
+            teacher_denom = teacher_valid.float().sum().clamp(min=1.0)
             t_log_ratio = torch.where(teacher_valid, safe_teacher_log_probs - log_probs, torch.zeros_like(log_probs))
             t_log_ratio = torch.clamp(t_log_ratio, min=-20.0, max=20.0)
             teacher_kl_per_token = torch.where(
@@ -1319,7 +1320,7 @@ class MOPDLoss(nn.Module):
                 torch.exp(t_log_ratio) - t_log_ratio - 1.0,
                 torch.zeros_like(log_probs),
             )
-            teacher_kl = teacher_kl_per_token.sum() / mask_denom
+            teacher_kl = teacher_kl_per_token.sum() / teacher_denom
 
             if pg_adv_for_clip is not None and use_clip:
                 is_clipped = (

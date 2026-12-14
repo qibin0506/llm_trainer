@@ -130,6 +130,17 @@ class MOPDTrainer(BaseRLTrainer):
                     f"`MOPDConfig.default_teacher` ('{cfg.default_teacher}') is not found in "
                     f"`MOPDConfig.teachers` keys: {list(cfg.teachers.keys())}."
                 )
+        else:
+            custom_temp_teachers = [
+                t_name for t_name, t_cfg in cfg.teachers.items()
+                if t_cfg.temperature is not None
+            ]
+            if custom_temp_teachers and TrainerTools().parallel.is_main_process:
+                Logger.std_log(
+                    f"[Warning] `TeacherConfig.temperature` is set for {custom_temp_teachers}, "
+                    "but `teacher_log_prob_service` only receives the global `temperature`. "
+                    "Per-teacher temperature overrides are ignored in external service mode."
+                )
 
         if cfg.rl_reward_coef > 0.0 and reward_func is None:
             raise ValueError(
@@ -461,7 +472,11 @@ class MOPDTrainer(BaseRLTrainer):
         3. 支持 'none' / 'batch' (全局跨卡标准化) / 'domain' (DN-MOPD 按领域独立跨卡标准化)；
         4. 可选 advantage_clip 截断并乘以领域教师权重与全局 distill_coef。
         """
-        valid_bool = loss_mask.bool()
+        valid_bool = (
+            loss_mask.bool()
+            & torch.isfinite(teacher_log_probs)
+            & torch.isfinite(old_log_probs)
+        )
         raw_diff = torch.where(
             valid_bool,
             teacher_log_probs.float() - old_log_probs.float(),
